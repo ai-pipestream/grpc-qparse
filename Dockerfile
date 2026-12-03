@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.28@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # grpc-qparse image: the qpdf-based cell-parser PDF backend, published as a
 # linux/amd64 + linux/arm64 manifest list (each leg built and smoke-tested
 # natively on its own architecture).
@@ -24,13 +24,13 @@
 # pinned to the manifest-list digest its tag named when it was pinned, so a
 # moved tag cannot change what is built; the tag stays for the reader.
 # Bump tag and digest together (docker buildx imagetools inspect <tag>).
-ARG GRPC_QPARSE_RUNTIME_IMAGE=dhi.io/debian-base:trixie-debian13@sha256:de80b468d8c492508f24b30e529accfaa8c59fe4505ddd72e969b324d276ad21
+ARG GRPC_QPARSE_RUNTIME_IMAGE=dhi.io/debian-base:trixie-debian13@sha256:80a0897e009a3950d7f3dbe706bc793757a2116152bf8ffeddcb3dff464df0f1
 
 # The image tag passed by the publish workflow; becomes build_version in
 # GetServiceInfo.
 ARG GRPC_QPARSE_BUILD_VERSION=dev
 
-FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS build
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates cmake g++ git make pkg-config zlib1g-dev \
