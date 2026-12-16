@@ -24,7 +24,7 @@
 # pinned to the manifest-list digest its tag named when it was pinned, so a
 # moved tag cannot change what is built; the tag stays for the reader.
 # Bump tag and digest together (docker buildx imagetools inspect <tag>).
-ARG GRPC_QPARSE_RUNTIME_IMAGE=dhi.io/debian-base:trixie-debian13@sha256:91aacc159d3e46e693c01ff59352811352ebf87c9a1ad520e54684ef0fc4f008
+ARG GRPC_QPARSE_RUNTIME_IMAGE=dhi.io/debian-base:trixie-debian13@sha256:20f5c07f5840c059214bfe1c56063795e0af65785bb358bce5c136485a3cab82
 
 # The image tag passed by the publish workflow; becomes build_version in
 # GetServiceInfo.
