@@ -60,10 +60,11 @@ ARG GRPC_QPARSE_BUILD_VERSION
 # variables, so a reused tree always configures the pinned commits.
 ARG TARGETARCH
 ARG GRPC_QPARSE_BUILD_CACHE_SCOPE=
+ARG GRPC_QPARSE_BUILD_JOBS=8
 RUN --mount=type=cache,id=grpc-qparse-trixie-grpc1.83.1-make-${TARGETARCH}${GRPC_QPARSE_BUILD_CACHE_SCOPE},target=/build \
     cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release \
         -DGRPC_QPARSE_BUILD_VERSION=${GRPC_QPARSE_BUILD_VERSION} \
-    && cmake --build /build --parallel 8 \
+    && cmake --build /build --parallel "${GRPC_QPARSE_BUILD_JOBS}" \
     && ctest --test-dir /build --output-on-failure \
     && mkdir -p /out/lib && cp /build/grpc_qparse /out/ \
     && cp -r /build/pdf_resources /out/pdf_resources \
