@@ -30,7 +30,9 @@
 #include <render.h>
 
 #include "engine_tables.h"
+#include "font_facts.h"
 #include "lzw_filter.h"
+#include "pdf_header.h"
 #include "qpdf_readers.h"
 #include "sha256.h"
 #include "valid_utf8.h"
@@ -224,66 +226,6 @@ QPDFObjectHandle BoxArray(const std::array<double, 4>& box) {
 // (page_font.h init_font_name and init_base_font).
 using FontKey = std::pair<std::string, std::string>;
 
-std::optional<std::string> NameOrString(QPDFObjectHandle object) {
-  if (object.isName()) return object.getName();
-  if (object.isString()) return object.getUTF8Value();
-  return std::nullopt;
-}
-
-QPDFObjectHandle DictionaryKey(QPDFObjectHandle dictionary,
-                               const char* key) {
-  return dictionary.isDictionary() ? dictionary.getKey(key)
-                                   : QPDFObjectHandle::newNull();
-}
-
-QPDFObjectHandle DescendantFont(QPDFObjectHandle font) {
-  QPDFObjectHandle descendants = DictionaryKey(font, "/DescendantFonts");
-  if (descendants.isArray() && descendants.getArrayNItems() > 0) {
-    return descendants.getArrayItem(0);
-  }
-  return QPDFObjectHandle::newNull();
-}
-
-// A font's name as the document writes it, from the places the engine
-// looks for one, in its order. A name is bytes, in any encoding.
-std::string WrittenFontName(QPDFObjectHandle font) {
-  const QPDFObjectHandle descendant = DescendantFont(font);
-  for (QPDFObjectHandle candidate :
-       {DictionaryKey(DictionaryKey(font, "/FontDescriptor"), "/FontName"),
-        DictionaryKey(DictionaryKey(descendant, "/FontDescriptor"),
-                      "/FontName"),
-        DictionaryKey(font, "/Name"), DictionaryKey(font, "/BaseFont"),
-        DictionaryKey(descendant, "/BaseFont")}) {
-    if (auto name = NameOrString(candidate)) return *name;
-  }
-  return "null";
-}
-
-// The streams a font dictionary can take its program from: a /FontFile,
-// /FontFile2 or /FontFile3 stream on its descriptor or its Type0
-// descendant's, or on either dictionary itself, wherever the engine looks
-// for one (page_font.h init_font_program).
-std::vector<QPDFObjectHandle> ProgramStreamsOf(QPDFObjectHandle font) {
-  std::vector<QPDFObjectHandle> programs;
-  const QPDFObjectHandle descendant = DescendantFont(font);
-  for (QPDFObjectHandle dictionary :
-       {DictionaryKey(font, "/FontDescriptor"),
-        DictionaryKey(descendant, "/FontDescriptor"), font, descendant}) {
-    for (const char* key : {"/FontFile", "/FontFile2", "/FontFile3"}) {
-      QPDFObjectHandle program = DictionaryKey(dictionary, key);
-      if (program.isStream()) programs.push_back(program);
-    }
-  }
-  return programs;
-}
-
-// Whether a font dictionary embeds its program. Read from the
-// dictionaries alone, so it holds whether or not the call decodes
-// programs.
-bool EmbedsProgram(QPDFObjectHandle font) {
-  return !ProgramStreamsOf(font).empty();
-}
-
 // A name as the engine passes it on: where it is not UTF-8, the engine
 // puts U+FFFD for the bytes that are not (qpdf/object.h sanitize_utf8).
 // Two fonts named in a legacy encoding often come out alike that way, so
@@ -291,14 +233,6 @@ bool EmbedsProgram(QPDFObjectHandle font) {
 std::string EngineName(const std::string& written) {
   return pdflib::qpdf_object::sanitize_utf8(written);
 }
-
-// What the document says of a font the engine names.
-struct FontFacts {
-  // Whether its dictionary embeds a program.
-  bool embedded = false;
-  // Its name as written, where the engine's form of it lost bytes.
-  std::string written_name;
-};
 
 // Every resource dictionary a page can draw from: its own, and those of
 // the form XObjects, tiling patterns and Type3 fonts it reaches, each
@@ -341,9 +275,9 @@ std::map<FontKey, FontFacts> FontFactsOf(QPDFObjectHandle resources) {
     if (!fonts.isDictionary()) continue;
     for (const std::string& key : fonts.getKeys()) {
       QPDFObjectHandle font = fonts.getKey(key);
-      const std::string written = WrittenFontName(font);
-      facts.emplace(FontKey(EngineName(key), EngineName(written)),
-                    FontFacts{EmbedsProgram(font), written});
+      FontFacts read = ReadFontFacts(font);
+      FontKey name(EngineName(key), EngineName(read.written_name));
+      facts.emplace(std::move(name), std::move(read));
     }
   }
   return facts;
@@ -1011,9 +945,9 @@ ResolveOutcome ResolveRequestBytes(const pdfv1::PdfDocument& request,
 // Parse and Render would give.
 void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
   const std::string& data = *out->buffer;
-  if (data.rfind("%PDF-", 0) != 0) {
+  if (!HasPdfHeader(data)) {
     out->status = pdfv1::LOAD_STATUS_NOT_PDF;
-    out->detail = "missing %PDF- header";
+    out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
   out->doc =
@@ -1125,12 +1059,11 @@ using FontProgram = std::shared_ptr<const pdflib::embedded_font_blob>;
 class FontInterner {
  public:
   // Returns the font's id, announcing a font seen for the first time in
-  // new_fonts, marked embedded when its dictionary embeds a program whether
-  // or not the call decoded it.
-  uint32_t Intern(const std::string& written_name, const FontProgram& program,
-                  bool embedded, pdfv1::FontTableChunk* new_fonts) {
-    std::string name = written_name;
-    if (!name.empty() && name.front() == '/') name.erase(0, 1);
+  // new_fonts with what its dictionary says of it: marked embedded when it
+  // embeds a program, whether or not the call decoded it.
+  uint32_t Intern(const FontFacts& facts, const FontProgram& program,
+                  pdfv1::FontTableChunk* new_fonts) {
+    std::string name = BareName(facts.written_name);
     std::pair<std::string, std::string> key(
         name, program != nullptr ? program->get_cache_key() : std::string());
     auto it = ids_.find(key);
@@ -1140,7 +1073,12 @@ class FontInterner {
     auto* ref = new_fonts->add_fonts();
     ref->set_font_id(id);
     ref->set_base_name(name);
-    ref->set_embedded(embedded || program != nullptr);
+    ref->set_embedded(facts.embedded || program != nullptr);
+    ref->set_kind(facts.kind);
+    if (facts.family.has_value()) ref->set_family(*facts.family);
+    if (facts.descriptor_flags.has_value()) {
+      ref->set_descriptor_flags(*facts.descriptor_flags);
+    }
     return id;
   }
 
@@ -1179,20 +1117,14 @@ class PageFonts {
     return it != fonts_.end() ? it->second : nullptr;
   }
 
-  // Whether the font's dictionary embeds a program, decoded or not.
-  bool Embedded(const std::string& font_key,
-                const std::string& font_name) const {
-    const auto it = facts_.find(Key(font_key, font_name));
-    return it != facts_.end() && it->second.embedded;
-  }
-
-  // The font's name as the document writes it. A font the page's own
-  // resources do not reach (one an annotation's appearance brings) keeps
-  // the engine's form of its name.
-  const std::string& WrittenName(const std::string& font_key,
-                                 const std::string& font_name) const {
-    const auto it = facts_.find(Key(font_key, font_name));
-    return it != facts_.end() ? it->second.written_name : font_name;
+  // What the font's dictionary says. A font the page's own resources do not
+  // reach (one an annotation's appearance brings) has only the engine's form
+  // of its name.
+  const FontFacts& FactsOf(const std::string& font_key,
+                           const std::string& font_name) {
+    const auto [it, added] = facts_.try_emplace(Key(font_key, font_name));
+    if (added) it->second.written_name = font_name;
+    return it->second;
   }
 
   const std::map<Key, FontProgram>& fonts() const { return fonts_; }
@@ -1220,15 +1152,15 @@ pdfv1::FontProgramFormat ProgramFormat(pdflib::embedded_font_format format) {
 
 // The embedded programs of the fonts a page draws with, under the ids
 // their cells carry, each sent once per stream.
-void CollectPrograms(const PageFonts& page_fonts, FontInterner* fonts,
+void CollectPrograms(PageFonts& page_fonts, FontInterner* fonts,
                      pdfv1::FontTableChunk* new_fonts,
                      std::set<uint32_t>* sent,
                      std::vector<pdfv1::EmbeddedFont>* out) {
   for (const auto& [key, program] : page_fonts.fonts()) {
     if (program == nullptr || !program->has_bytes()) continue;
     const uint32_t id =
-        fonts->Intern(page_fonts.WrittenName(key.first, key.second), program,
-                      /*embedded=*/true, new_fonts);
+        fonts->Intern(page_fonts.FactsOf(key.first, key.second), program,
+                      new_fonts);
     if (!sent->insert(id).second) continue;
     pdfv1::EmbeddedFont font;
     font.set_font_id(id);
@@ -1990,9 +1922,8 @@ grpc::Status QparseServiceImpl::ParseTo(
           const TableRead read = FillTextCells(
               entry("cells"), offset,
               [&](const std::string& key, const std::string& name) {
-                return fonts.Intern(page_fonts.WrittenName(key, name),
-                                    page_fonts.ProgramOf(key, name),
-                                    page_fonts.Embedded(key, name), &new_fonts);
+                return fonts.Intern(page_fonts.FactsOf(key, name),
+                                    page_fonts.ProgramOf(key, name), &new_fonts);
               },
               chunk);
           page_cells = read.items;
@@ -2010,8 +1941,7 @@ grpc::Status QparseServiceImpl::ParseTo(
         // requested or not; programs go only to a call that asked for them.
         if (want_fonts) {
           for (const auto& [key, program] : page_fonts.fonts()) {
-            fonts.Intern(page_fonts.WrittenName(key.first, key.second), program,
-                         page_fonts.Embedded(key.first, key.second),
+            fonts.Intern(page_fonts.FactsOf(key.first, key.second), program,
                          &new_fonts);
           }
         }

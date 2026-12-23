@@ -32,7 +32,10 @@ share a name but not a program get two ids. `PDF_FAMILY_FONTS` sends the
 font table; programs are decoded and sent, once each, only when
 `PDF_FAMILY_EMBEDDED_FONTS` is requested. A `FontRef` is marked
 `embedded` whenever its font dictionary carries a program (`/FontFile`,
-`/FontFile2` or `/FontFile3`), whether or not the call decodes it.
+`/FontFile2` or `/FontFile3`), whether or not the call decodes it. Its
+`kind` is the dictionary's `/Subtype`, and `descriptor_flags` and `family`
+are the font descriptor's `/Flags` and `/FontFamily`, a Type0 font's read
+from its descendant. A font without a descriptor has neither.
 
 A document that does not open gets the typed verdict qpdf's error code
 gives: `LOAD_STATUS_PASSWORD_REQUIRED` for an encrypted file opened
@@ -41,6 +44,8 @@ given does not open it, `LOAD_STATUS_UNSUPPORTED_ENCRYPTION` for a
 security handler, `/V` or `/R` qpdf does not implement,
 `LOAD_STATUS_CORRUPT` for damage qpdf cannot recover from, and
 `LOAD_STATUS_ENGINE_ERROR` for anything else.
+A `%PDF-` header may start anywhere in the first 1024 bytes, as qpdf allows;
+without one there the verdict is `LOAD_STATUS_NOT_PDF`.
 
 The engine is safe to use concurrently through independent per-request
 decoder instances, so the service is plain thread-per-request; there is no

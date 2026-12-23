@@ -241,6 +241,7 @@ add_executable(grpc_qparse
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
   src/engine_tables.cpp
+  src/font_facts.cpp
   src/qpdf_readers.cpp
   src/valid_utf8.cpp
   src/call_slots.cpp
@@ -263,6 +264,7 @@ add_executable(qparse_contract_test
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
   src/engine_tables.cpp
+  src/font_facts.cpp
   src/qpdf_readers.cpp
   src/valid_utf8.cpp
   src/call_slots.cpp
@@ -288,3 +290,27 @@ target_include_directories(qparse_engine_tables_test PRIVATE src)
 target_include_directories(qparse_engine_tables_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
 target_link_libraries(qparse_engine_tables_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
 add_test(NAME qparse_engine_tables COMMAND qparse_engine_tables_test)
+
+# What the font table says of each kind of font, and documents whose header
+# does not start at byte 0. The test writes its own PDFs.
+add_executable(qparse_font_header_test
+  test/font_header_test.cpp
+  src/parse_stream_session.cpp
+  src/qparse_service_impl.cpp
+  src/engine_tables.cpp
+  src/font_facts.cpp
+  src/qpdf_readers.cpp
+  src/valid_utf8.cpp
+  src/call_slots.cpp
+  src/document_cache.cpp
+  src/lzw_filter.cpp
+  src/sha256.cpp)
+target_include_directories(qparse_font_header_test PRIVATE src)
+target_include_directories(qparse_font_header_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
+target_compile_definitions(qparse_font_header_test PRIVATE
+  ROOT_PATH="${TOPLEVEL_PREFIX_PATH}" LOGURU_WITH_STREAMS=1
+  GRPC_QPARSE_BUILD_VERSION="${GRPC_QPARSE_BUILD_VERSION}")
+target_link_libraries(qparse_font_header_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+add_test(NAME qparse_font_header COMMAND qparse_font_header_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
