@@ -243,6 +243,7 @@ add_executable(grpc_qparse
   src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
+  src/resource_walk.cpp
   src/valid_utf8.cpp
   src/call_slots.cpp
   src/document_cache.cpp
@@ -266,6 +267,7 @@ add_executable(qparse_contract_test
   src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
+  src/resource_walk.cpp
   src/valid_utf8.cpp
   src/call_slots.cpp
   src/document_cache.cpp
@@ -300,6 +302,7 @@ add_executable(qparse_font_header_test
   src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
+  src/resource_walk.cpp
   src/valid_utf8.cpp
   src/call_slots.cpp
   src/document_cache.cpp

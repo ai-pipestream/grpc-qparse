@@ -3,8 +3,10 @@
 // and where a document's %PDF- header may start. Each PDF is written here, so
 // the expected values stand beside the dictionaries they come from.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -85,6 +87,7 @@ struct ParseResult {
 ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
                   const std::vector<pdfv1::PdfFamily>& families) {
   grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
   pdfv1::ParseRequest request;
   request.mutable_document()->set_data(pdf);
   for (pdfv1::PdfFamily family : families) request.add_families(family);
@@ -116,6 +119,11 @@ ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
     }
   }
   result.status = reader->Finish();
+  if (result.status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {
+    // The handler may never return, and the server would wait for it.
+    std::fprintf(stderr, "FAIL: a Parse did not end in 30 s\n");
+    std::_Exit(1);
+  }
   return result;
 }
 
@@ -287,6 +295,94 @@ void CheckSharedNames(pdfv1::PdfBackendService::Stub* stub) {
                   {"the composite font", {}, pdfv1::FONT_KIND_TYPE0, 4, {}}});
 }
 
+// A resource name whose bytes are not UTF-8.
+void CheckLegacyKey(pdfv1::PdfBackendService::Stub* stub) {
+  CheckCellFonts(
+      stub, "a resource name in a legacy encoding",
+      {"<< /Type /Catalog /Pages 2 0 R >>",
+       "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+       "<< /Type /Page /Parent 2 0 R /Contents 4 0 R "
+       "/Resources << /Font << /F#fc 5 0 R >> >> >>",
+       Stream("BT /F#fc 18 Tf 72 700 Td (AB) Tj ET"), SimpleFont("Type1"),
+       Descriptor("/Flags 34")},
+      {{"its font", {}, pdfv1::FONT_KIND_TYPE1, 34, {}}});
+}
+
+std::string Form(const std::string& resources) {
+  const std::string content = "BT /F1 12 Tf 5 5 Td (AB) Tj ET";
+  return "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << " +
+         resources + " >> /Length " + std::to_string(content.size()) +
+         " >>\nstream\n" + content + "\nendstream";
+}
+
+// Resources that lead back to themselves, which a walk over them must
+// notice, and the states of an appearance, of which one is drawn.
+void CheckResourceWalk(pdfv1::PdfBackendService::Stub* stub) {
+  struct Case {
+    std::string name;
+    std::string page;        // Entries of the page's /Resources.
+    std::string catalog;     // Entries of the catalog.
+    std::string annotation;  // Entries of the annotation.
+    std::vector<std::string> forms;  // Objects 9 and 10.
+  };
+  const std::string font = "/Font << /F1 5 0 R >> ";
+  const std::string drawn = "/AP << /N 9 0 R >>";
+  const std::string self = Form(font + "/XObject << /Me 9 0 R >>");
+  const std::string plain = Form(font);
+  const std::vector<Case> cases = {
+      {"an appearance that names itself", font, "", drawn, {self, plain}},
+      {"an appearance that is listed as a font", font, "", drawn,
+       {Form("/Font << /F1 5 0 R /F2 9 0 R >>"), plain}},
+      {"two appearances that name each other", font, "", drawn,
+       {Form(font + "/XObject << /You 10 0 R >>"),
+        Form(font + "/XObject << /Me 9 0 R >>")}},
+      {"a state that is not drawn names itself", font, "",
+       "/AS /On /AP << /N << /Off 9 0 R /On 10 0 R >> >>", {self, plain}},
+      {"a state that is not drawn has another font", "", "",
+       "/AS /On /AP << /N << /Off 9 0 R /On 10 0 R >> >>",
+       {Form("/Font << /F1 11 0 R >>"), plain}},
+      {"a form of the page that names itself",
+       font + "/XObject << /Me 9 0 R >>", "", "", {self, plain}},
+      {"a form of the default resources that names itself", "",
+       "/AcroForm << /Fields [8 0 R] /DR << " + font +
+           "/XObject << /Me 9 0 R >> >> >>",
+       "/AP << /N 10 0 R >>", {self, Form("")}},
+      {"an annotation under /Annot", "", "", drawn, {plain, plain}},
+  };
+  for (const Case& c : cases) {
+    const bool misspelled = c.name == "an annotation under /Annot";
+    const ParseResult result = Parse(
+        stub,
+        Pdf({"<< /Type /Catalog /Pages 2 0 R " + c.catalog + " >>",
+             "<< /Type /Pages /Kids [3 0 R 12 0 R] /Count 2 "
+             "/MediaBox [0 0 612 792] >>",
+             "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << " +
+                 c.page + " >> /" + (misspelled ? "Annot" : "Annots") +
+                 " [8 0 R] >>",
+             Stream(" "), SimpleFont("Type1"),
+             Descriptor("/Flags 262208 /FontFamily (Ann)"),
+             Stream("BT /F1 18 Tf 72 700 Td (AB) Tj ET"),
+             "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (AB) "
+             "/F 4 /DA (/F1 12 Tf 0 g) /Rect [72 700 172 720] " +
+                 c.annotation + " >>",
+             c.forms[0], c.forms[1],
+             "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Demo-Bd "
+             "/FontDescriptor << /FontName /ABCDEF+Demo-Bd /Flags 32 >>" +
+                 kSimple + " >>",
+             "<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Resources << " +
+                 font + " >> >>"}),
+        {pdfv1::PDF_FAMILY_TEXT_CELLS, pdfv1::PDF_FAMILY_FONTS});
+    Check(result.status.ok(), c.name + ": Parse is OK");
+    Check(result.fonts.size() == 1 && result.cell_fonts.size() == 1,
+          c.name + ": one font and page 2's cell, got " +
+              std::to_string(result.fonts.size()) + " and " +
+              std::to_string(result.cell_fonts.size()));
+    for (const auto& ref : result.fonts) {
+      CheckFont(ref, {c.name, {}, pdfv1::FONT_KIND_TYPE1, 262208, "Ann"});
+    }
+  }
+}
+
 // The font of an annotation's appearance: listed by the appearance itself,
 // or only by the form's default resources. Its text is a form field and
 // not a cell. Page 2 draws with the same font.
@@ -435,7 +531,9 @@ int main(int argc, char** argv) {
 
   CheckFontFacts(stub.get(), fixtures);
   CheckSharedNames(stub.get());
+  CheckLegacyKey(stub.get());
   CheckAnnotationFonts(stub.get());
+  CheckResourceWalk(stub.get());
   CheckHeaderOffsets(stub.get(), hello);
 
   server->Shutdown();

@@ -35,6 +35,7 @@
 #include "lzw_filter.h"
 #include "pdf_header.h"
 #include "qpdf_readers.h"
+#include "resource_walk.h"
 #include "sha256.h"
 #include "valid_utf8.h"
 
@@ -230,59 +231,21 @@ using FontKey = std::pair<std::string, std::string>;
 // A name as the engine passes it on: where it is not UTF-8, the engine
 // puts U+FFFD for the bytes that are not (qpdf/object.h sanitize_utf8).
 // Two fonts named in a legacy encoding often come out alike that way, so
-// the engine's form is only the key a cell's font is found by.
+// the engine's form is only what a cell's font is found by. A resource
+// name it leaves as it is.
 std::string EngineName(const std::string& written) {
   return pdflib::qpdf_object::sanitize_utf8(written);
 }
 
-// Every resource dictionary a page can draw from: its own, and those of
-// the form XObjects, tiling patterns and Type3 fonts it reaches, each
-// once. A worklist rather than recursion, so a deep chain of nested forms
-// cannot exhaust the stack.
-std::vector<QPDFObjectHandle> ReachableResources(QPDFObjectHandle resources) {
-  std::vector<QPDFObjectHandle> found;
-  std::vector<QPDFObjectHandle> pending = {resources};
-  std::set<QPDFObjGen> seen;
-  // Direct objects cannot form a cycle; an indirect one is visited once.
-  auto first_visit = [&seen](QPDFObjectHandle object) {
-    return !object.isIndirect() || seen.insert(object.getObjGen()).second;
-  };
-  while (!pending.empty()) {
-    QPDFObjectHandle current = pending.back();
-    pending.pop_back();
-    if (!current.isDictionary() || !first_visit(current)) continue;
-    found.push_back(current);
-    for (const char* category : {"/Font", "/XObject", "/Pattern"}) {
-      QPDFObjectHandle entries = current.getKey(category);
-      if (!entries.isDictionary()) continue;
-      for (const std::string& key : entries.getKeys()) {
-        QPDFObjectHandle owner = entries.getKey(key);
-        if (owner.isStream()) owner = owner.getDict();
-        if (!owner.isDictionary() || !first_visit(owner)) continue;
-        pending.push_back(owner.getKey("/Resources"));
-      }
-    }
-  }
-  return found;
-}
-
-// The fonts that can be drawn with from these resource dictionaries and
-// every one they reach, under the key the engine gives a cell's font. Two
-// fonts the engine cannot tell apart share an entry; the first one met
+// The fonts the walk found, under the key the engine gives a cell's font.
+// Two fonts the engine cannot tell apart share an entry; the first one met
 // stays.
-std::map<FontKey, FontFacts> FontFactsOf(
-    const std::vector<QPDFObjectHandle>& roots) {
+std::map<FontKey, FontFacts> FontFactsOf(const ResourceWalk& walk) {
   std::map<FontKey, FontFacts> facts;
-  for (QPDFObjectHandle root : roots) {
-    for (QPDFObjectHandle reachable : ReachableResources(root)) {
-      QPDFObjectHandle fonts = reachable.getKey("/Font");
-      if (!fonts.isDictionary()) continue;
-      for (const std::string& key : fonts.getKeys()) {
-        FontFacts read = ReadFontFacts(fonts.getKey(key));
-        FontKey name(EngineName(key), EngineName(read.written_name));
-        facts.emplace(std::move(name), std::move(read));
-      }
-    }
+  for (const auto& [key, font] : walk.Fonts()) {
+    FontFacts read = ReadFontFacts(font);
+    FontKey name(key, EngineName(read.written_name));
+    facts.emplace(std::move(name), std::move(read));
   }
   return facts;
 }
@@ -350,7 +313,9 @@ class OversizedImages {
   std::vector<std::string> Replace(QPDF* qpdf, QPDFObjectHandle resources,
                                    uint64_t max_pixels) {
     std::vector<std::string> names;
-    for (QPDFObjectHandle reachable : ReachableResources(resources)) {
+    ResourceWalk walk;
+    walk.AddResources(resources);
+    for (QPDFObjectHandle reachable : walk.found()) {
       QPDFObjectHandle xobjects = reachable.getKey("/XObject");
       if (!xobjects.isDictionary()) continue;
       for (const std::string& key : xobjects.getKeys()) {
@@ -581,7 +546,9 @@ class DocumentPages {
   // can name without listing them itself. Read once per document.
   const std::map<FontKey, FontFacts>& FormFonts() {
     if (!form_fonts_.has_value()) {
-      form_fonts_ = FontFactsOf({FormResources()});
+      ResourceWalk walk;
+      walk.AddResources(FormResources());
+      form_fonts_ = FontFactsOf(walk);
     }
     return *form_fonts_;
   }
@@ -819,48 +786,41 @@ class DocumentPages {
     return DictionaryKey(DictionaryKey(qpdf_.getRoot(), "/AcroForm"), "/DR");
   }
 
-  // The page's own resources, then those of its annotations' normal
-  // appearances.
-  std::vector<QPDFObjectHandle> PageResources(int index) const {
+  // The page's own resources, then those of the appearances the engine
+  // draws for its annotations (decode_annot_appearance): the normal one, or
+  // the one of its states that /AS names. The engine reads /Annot too.
+  ResourceWalk PageResources(int index) const {
     QPDFObjectHandle page = pages_.at(static_cast<size_t>(index));
-    std::vector<QPDFObjectHandle> roots = {
-        QPDFPageObjectHelper(page).getAttribute("/Resources", false)};
-    auto add_appearance = [&roots](QPDFObjectHandle appearance) {
-      if (appearance.isStream()) {
-        roots.push_back(appearance.getDict().getKey("/Resources"));
-      }
-    };
-    QPDFObjectHandle annotations = DictionaryKey(page, "/Annots");
-    if (!annotations.isArray()) return roots;
-    for (QPDFObjectHandle annotation : annotations.aitems()) {
-      QPDFObjectHandle normal =
-          DictionaryKey(DictionaryKey(annotation, "/AP"), "/N");
-      add_appearance(normal);
-      if (!normal.isDictionary()) continue;
-      for (const std::string& state : normal.getKeys()) {
-        add_appearance(normal.getKey(state));
+    ResourceWalk walk;
+    walk.AddResources(
+        QPDFPageObjectHelper(page).getAttribute("/Resources", false));
+    for (const char* key : {"/Annot", "/Annots"}) {
+      QPDFObjectHandle annotations = DictionaryKey(page, key);
+      if (!annotations.isArray()) continue;
+      for (QPDFObjectHandle annotation : annotations.aitems()) {
+        QPDFObjectHandle drawn =
+            DictionaryKey(DictionaryKey(annotation, "/AP"), "/N");
+        const QPDFObjectHandle state = DictionaryKey(annotation, "/AS");
+        if (drawn.isDictionary() && state.isName()) {
+          drawn = drawn.getKey(state.getName());
+        }
+        if (drawn.isStream()) walk.AddContent(drawn);
       }
     }
-    return roots;
+    return walk;
   }
 
   // How a qpdf warning names each font program stream the engine can load
   // for a page: those of the fonts the page's content reaches, of its
   // annotations' normal appearances, and of the form's default resources.
   std::set<std::string> FontProgramObjects(int index) {
-    std::vector<QPDFObjectHandle> roots = PageResources(index);
-    roots.push_back(FormResources());
+    ResourceWalk walk = PageResources(index);
+    walk.AddResources(FormResources());
     std::set<std::string> named;
-    for (QPDFObjectHandle root : roots) {
-      for (QPDFObjectHandle reachable : ReachableResources(root)) {
-        QPDFObjectHandle fonts = reachable.getKey("/Font");
-        if (!fonts.isDictionary()) continue;
-        for (const std::string& key : fonts.getKeys()) {
-          for (QPDFObjectHandle program : ProgramStreamsOf(fonts.getKey(key))) {
-            named.insert(qpdf_.getFilename() + ", stream object " +
-                         program.getObjGen().unparse(' '));
-          }
-        }
+    for (const auto& [key, font] : walk.Fonts()) {
+      for (QPDFObjectHandle program : ProgramStreamsOf(font)) {
+        named.insert(qpdf_.getFilename() + ", stream object " +
+                     program.getObjGen().unparse(' '));
       }
     }
     return named;
