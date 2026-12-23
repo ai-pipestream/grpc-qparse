@@ -34,8 +34,8 @@ font table; programs are decoded and sent, once each, only when
 `embedded` whenever its font dictionary carries a program (`/FontFile`,
 `/FontFile2` or `/FontFile3`), whether or not the call decodes it. Its
 `kind` is the dictionary's `/Subtype`, and `descriptor_flags` and `family`
-are the font descriptor's `/Flags` and `/FontFamily`, a Type0 font's read
-from its descendant. A font without a descriptor has neither.
+are the font descriptor's `/Flags` and `/FontFamily`; what a Type0 font does
+not have itself is read from its descendant. A font without a descriptor has neither.
 
 A document that does not open gets the typed verdict qpdf's error code
 gives: `LOAD_STATUS_PASSWORD_REQUIRED` for an encrypted file opened

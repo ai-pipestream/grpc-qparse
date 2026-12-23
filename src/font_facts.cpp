@@ -51,6 +51,26 @@ pdfv1::FontKind KindOf(QPDFObjectHandle font) {
   return pdfv1::FONT_KIND_UNSPECIFIED;
 }
 
+std::optional<std::string> FamilyIn(QPDFObjectHandle descriptor) {
+  const QPDFObjectHandle written = DictionaryKey(descriptor, "/FontFamily");
+  std::optional<std::string> family = NameOrString(written);
+  if (!family.has_value()) return std::nullopt;
+  if (written.isName()) family->erase(0, 1);  // The slash.
+  if (family->empty()) return std::nullopt;
+  return family;
+}
+
+std::optional<uint32_t> FlagsIn(QPDFObjectHandle descriptor) {
+  const QPDFObjectHandle flags = DictionaryKey(descriptor, "/Flags");
+  if (!flags.isInteger()) return std::nullopt;
+  // Flags no 32-bit field can hold are damage, not a bit set to pass on.
+  const long long value = flags.getIntValue();
+  if (value < 0 || value > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(value);
+}
+
 }  // namespace
 
 QPDFObjectHandle DictionaryKey(QPDFObjectHandle dictionary, const char* key) {
@@ -78,22 +98,16 @@ FontFacts ReadFontFacts(QPDFObjectHandle font) {
   facts.written_name = WrittenFontName(font);
   facts.kind = KindOf(font);
 
-  QPDFObjectHandle descriptor = DictionaryKey(font, "/FontDescriptor");
-  if (!descriptor.isDictionary()) {
-    descriptor = DictionaryKey(DescendantFont(font), "/FontDescriptor");
-  }
-  std::optional<std::string> family =
-      NameOrString(DictionaryKey(descriptor, "/FontFamily"));
-  if (family.has_value()) {
-    if (family->starts_with('/')) family->erase(0, 1);
-    if (!family->empty()) facts.family = std::move(family);
-  }
-  const QPDFObjectHandle flags = DictionaryKey(descriptor, "/Flags");
-  if (flags.isInteger()) {
-    // Flags no 32-bit field can hold are damage, not a bit set to pass on.
-    const long long value = flags.getIntValue();
-    if (value >= 0 && value <= std::numeric_limits<uint32_t>::max()) {
-      facts.descriptor_flags = static_cast<uint32_t>(value);
+  // Each entry on its own, like the name: a damaged Type0 font can have a
+  // descriptor too, without what its descendant's says.
+  for (QPDFObjectHandle dictionary : {font, DescendantFont(font)}) {
+    const QPDFObjectHandle descriptor =
+        DictionaryKey(dictionary, "/FontDescriptor");
+    if (!facts.family.has_value()) {
+      facts.family = FamilyIn(descriptor);
+    }
+    if (!facts.descriptor_flags.has_value()) {
+      facts.descriptor_flags = FlagsIn(descriptor);
     }
   }
   return facts;

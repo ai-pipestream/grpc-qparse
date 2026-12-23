@@ -146,6 +146,24 @@ std::string SimpleFont(const std::string& subtype) {
          " /BaseFont /ABCDEF+Demo-Bd /FontDescriptor 6 0 R" + kSimple + " >>";
 }
 
+// A Type0 font with the given entries of its own, its descendant's
+// descriptor, the descendant and a /ToUnicode map.
+std::vector<std::string> Type0Font(const std::string& own,
+                                   const std::string& descendant) {
+  return {"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Demo-Bd "
+          "/Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 8 0 R " +
+              own + " >>",
+          Descriptor(descendant),
+          "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Demo-Bd "
+          "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+          "/Supplement 0 >> /FontDescriptor 6 0 R /DW 600 >>",
+          Stream("/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
+                 "/CMapName /Demo def /CMapType 2 def\n"
+                 "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                 "1 beginbfchar\n<4142> <0041>\nendbfchar\n"
+                 "endcmap end end")};
+}
+
 void CheckFontFacts(pdfv1::PdfBackendService::Stub* stub,
                     const std::string& fixtures) {
   // Bit 19 (ForceBold), bit 7 (Italic) and bit 6 (Nonsymbolic).
@@ -171,18 +189,22 @@ void CheckFontFacts(pdfv1::PdfBackendService::Stub* stub,
        {SimpleFont("TrueType"), Descriptor("/Flags 4294967296")},
        pdfv1::FONT_KIND_TRUETYPE, std::nullopt, std::nullopt},
       {"Type0 with its descendant's descriptor",
-       {"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Demo-Bd "
-        "/Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 8 0 R >>",
-        Descriptor(flags + " /FontFamily (Demo Wide)"),
-        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Demo-Bd "
-        "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
-        "/Supplement 0 >> /FontDescriptor 6 0 R /DW 600 >>",
-        Stream("/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
-               "/CMapName /Demo def /CMapType 2 def\n"
-               "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
-               "1 beginbfchar\n<4142> <0041>\nendbfchar\n"
-               "endcmap end end")},
+       Type0Font("", flags + " /FontFamily (Demo Wide)"),
        pdfv1::FONT_KIND_TYPE0, bold_italic, "Demo Wide"},
+      {"Type0 with an empty descriptor of its own",
+       Type0Font("/FontDescriptor << >>", flags + " /FontFamily (Demo Wide)"),
+       pdfv1::FONT_KIND_TYPE0, bold_italic, "Demo Wide"},
+      {"Type0 with flags of its own and its descendant's family",
+       Type0Font("/FontDescriptor << /Flags 4 >>",
+                 flags + " /FontFamily (Demo Wide)"),
+       pdfv1::FONT_KIND_TYPE0, 4, "Demo Wide"},
+      {"Type0 with damaged flags of its own",
+       Type0Font("/FontDescriptor << /Flags -1 /FontFamily (Own) >>",
+                 flags + " /FontFamily (Demo Wide)"),
+       pdfv1::FONT_KIND_TYPE0, bold_italic, "Own"},
+      {"a family that starts with a slash",
+       {SimpleFont("TrueType"), Descriptor("/Flags 32 /FontFamily (/Demo)")},
+       pdfv1::FONT_KIND_TRUETYPE, 32, "/Demo"},
       {"Type3",
        {"<< /Type /Font /Subtype /Type3 /Name /Drawn "
         "/FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
