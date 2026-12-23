@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -265,19 +266,22 @@ std::vector<QPDFObjectHandle> ReachableResources(QPDFObjectHandle resources) {
   return found;
 }
 
-// The fonts a page can draw with, in every resource dictionary it
-// reaches, under the key the engine gives a cell's font. Two fonts the
-// engine cannot tell apart share an entry; the first one met stays.
-std::map<FontKey, FontFacts> FontFactsOf(QPDFObjectHandle resources) {
+// The fonts that can be drawn with from these resource dictionaries and
+// every one they reach, under the key the engine gives a cell's font. Two
+// fonts the engine cannot tell apart share an entry; the first one met
+// stays.
+std::map<FontKey, FontFacts> FontFactsOf(
+    const std::vector<QPDFObjectHandle>& roots) {
   std::map<FontKey, FontFacts> facts;
-  for (QPDFObjectHandle reachable : ReachableResources(resources)) {
-    QPDFObjectHandle fonts = reachable.getKey("/Font");
-    if (!fonts.isDictionary()) continue;
-    for (const std::string& key : fonts.getKeys()) {
-      QPDFObjectHandle font = fonts.getKey(key);
-      FontFacts read = ReadFontFacts(font);
-      FontKey name(EngineName(key), EngineName(read.written_name));
-      facts.emplace(std::move(name), std::move(read));
+  for (QPDFObjectHandle root : roots) {
+    for (QPDFObjectHandle reachable : ReachableResources(root)) {
+      QPDFObjectHandle fonts = reachable.getKey("/Font");
+      if (!fonts.isDictionary()) continue;
+      for (const std::string& key : fonts.getKeys()) {
+        FontFacts read = ReadFontFacts(fonts.getKey(key));
+        FontKey name(EngineName(key), EngineName(read.written_name));
+        facts.emplace(std::move(name), std::move(read));
+      }
     }
   }
   return facts;
@@ -566,12 +570,20 @@ class DocumentPages {
     return geometry_.at(static_cast<size_t>(index));
   }
 
-  // The fonts the page's content can draw with. Call it after Decode,
-  // which pins inherited resources on the page.
+  // The fonts the page's content and its annotations' appearances can draw
+  // with; the content's come first. Call it after Decode, which pins
+  // inherited resources on the page.
   std::map<FontKey, FontFacts> Fonts(int index) const {
-    QPDFObjectHandle page = pages_.at(static_cast<size_t>(index));
-    return FontFactsOf(
-        QPDFPageObjectHelper(page).getAttribute("/Resources", false));
+    return FontFactsOf(PageResources(index));
+  }
+
+  // The fonts of the form's default resources, which a field's appearance
+  // can name without listing them itself. Read once per document.
+  const std::map<FontKey, FontFacts>& FormFonts() {
+    if (!form_fonts_.has_value()) {
+      form_fonts_ = FontFactsOf({FormResources()});
+    }
+    return *form_fonts_;
   }
 
   // What qpdf said while it opened the document and read its page tree.
@@ -802,31 +814,42 @@ class DocumentPages {
   }
 
  private:
-  // How a qpdf warning names each font program stream the engine can load
-  // for a page: those of the fonts the page's content reaches, of its
-  // annotations' normal appearances, and of the form's default resources.
-  std::set<std::string> FontProgramObjects(int index) {
+  // The form's default resources.
+  QPDFObjectHandle FormResources() {
+    return DictionaryKey(DictionaryKey(qpdf_.getRoot(), "/AcroForm"), "/DR");
+  }
+
+  // The page's own resources, then those of its annotations' normal
+  // appearances.
+  std::vector<QPDFObjectHandle> PageResources(int index) const {
     QPDFObjectHandle page = pages_.at(static_cast<size_t>(index));
     std::vector<QPDFObjectHandle> roots = {
-        QPDFPageObjectHelper(page).getAttribute("/Resources", false),
-        DictionaryKey(DictionaryKey(qpdf_.getRoot(), "/AcroForm"), "/DR")};
+        QPDFPageObjectHelper(page).getAttribute("/Resources", false)};
     auto add_appearance = [&roots](QPDFObjectHandle appearance) {
       if (appearance.isStream()) {
         roots.push_back(appearance.getDict().getKey("/Resources"));
       }
     };
     QPDFObjectHandle annotations = DictionaryKey(page, "/Annots");
-    if (annotations.isArray()) {
-      for (QPDFObjectHandle annotation : annotations.aitems()) {
-        QPDFObjectHandle normal =
-            DictionaryKey(DictionaryKey(annotation, "/AP"), "/N");
-        add_appearance(normal);
-        if (!normal.isDictionary()) continue;
-        for (const std::string& state : normal.getKeys()) {
-          add_appearance(normal.getKey(state));
-        }
+    if (!annotations.isArray()) return roots;
+    for (QPDFObjectHandle annotation : annotations.aitems()) {
+      QPDFObjectHandle normal =
+          DictionaryKey(DictionaryKey(annotation, "/AP"), "/N");
+      add_appearance(normal);
+      if (!normal.isDictionary()) continue;
+      for (const std::string& state : normal.getKeys()) {
+        add_appearance(normal.getKey(state));
       }
     }
+    return roots;
+  }
+
+  // How a qpdf warning names each font program stream the engine can load
+  // for a page: those of the fonts the page's content reaches, of its
+  // annotations' normal appearances, and of the form's default resources.
+  std::set<std::string> FontProgramObjects(int index) {
+    std::vector<QPDFObjectHandle> roots = PageResources(index);
+    roots.push_back(FormResources());
     std::set<std::string> named;
     for (QPDFObjectHandle root : roots) {
       for (QPDFObjectHandle reachable : ReachableResources(root)) {
@@ -861,6 +884,7 @@ class DocumentPages {
   std::vector<QPDFExc> held_warnings_;
   std::optional<long long> declared_pages_;
   OversizedImages oversized_;
+  std::optional<std::map<FontKey, FontFacts>> form_fonts_;
 };
 
 struct LoadedDocument {
@@ -1053,9 +1077,11 @@ using FontProgram = std::shared_ptr<const pdflib::embedded_font_blob>;
 
 // Assigns stable font ids within one stream. A font is the name the engine
 // gives cells and text instructions alike (the descriptor's /FontName,
-// else /BaseFont), together with the content key of its embedded program
-// when the call decoded programs: two subsets that share a name but not a
-// program stay apart, and one font used on many pages keeps one id.
+// else /BaseFont), together with what its dictionary says of it and the
+// content key of its embedded program when the call decoded programs. Two
+// fonts that share a name but not a program or a kind stay apart, such as
+// the simple and the composite font a word processor writes for one
+// typeface, and one font used on many pages keeps one id.
 class FontInterner {
  public:
   // Returns the font's id, announcing a font seen for the first time in
@@ -1064,8 +1090,9 @@ class FontInterner {
   uint32_t Intern(const FontFacts& facts, const FontProgram& program,
                   pdfv1::FontTableChunk* new_fonts) {
     std::string name = BareName(facts.written_name);
-    std::pair<std::string, std::string> key(
-        name, program != nullptr ? program->get_cache_key() : std::string());
+    const bool embedded = facts.embedded || program != nullptr;
+    Key key(name, program != nullptr ? program->get_cache_key() : std::string(),
+            embedded, facts.kind, facts.family, facts.descriptor_flags);
     auto it = ids_.find(key);
     if (it != ids_.end()) return it->second;
     const auto id = static_cast<uint32_t>(ids_.size());
@@ -1073,7 +1100,7 @@ class FontInterner {
     auto* ref = new_fonts->add_fonts();
     ref->set_font_id(id);
     ref->set_base_name(name);
-    ref->set_embedded(facts.embedded || program != nullptr);
+    ref->set_embedded(embedded);
     ref->set_kind(facts.kind);
     if (facts.family.has_value()) ref->set_family(*facts.family);
     if (facts.descriptor_flags.has_value()) {
@@ -1083,7 +1110,9 @@ class FontInterner {
   }
 
  private:
-  std::map<std::pair<std::string, std::string>, uint32_t> ids_;
+  using Key = std::tuple<std::string, std::string, bool, pdfv1::FontKind,
+                         std::optional<std::string>, std::optional<uint32_t>>;
+  std::map<Key, uint32_t> ids_;
 };
 
 // The fonts one page draws text with, keyed the way the engine keys a
@@ -1094,8 +1123,10 @@ class PageFonts {
  public:
   using Key = FontKey;
 
-  explicit PageFonts(std::map<Key, FontFacts> facts)
-      : facts_(std::move(facts)) {}
+  // The document is asked for its form's fonts when a cell's font is none of
+  // the page's; it must outlive this object.
+  PageFonts(DocumentPages* document, int index)
+      : document_(document), facts_(document->Fonts(index)) {}
 
   void set_size(const pdflib::size_instruction&) {}
   void render_widget(pdflib::text_widget_instruction&) {}
@@ -1117,19 +1148,23 @@ class PageFonts {
     return it != fonts_.end() ? it->second : nullptr;
   }
 
-  // What the font's dictionary says. A font the page's own resources do not
-  // reach (one an annotation's appearance brings) has only the engine's form
-  // of its name.
+  // What the font's dictionary says. A font that neither the page nor the
+  // form lists has only the engine's form of its name.
   const FontFacts& FactsOf(const std::string& font_key,
                            const std::string& font_name) {
-    const auto [it, added] = facts_.try_emplace(Key(font_key, font_name));
-    if (added) it->second.written_name = font_name;
-    return it->second;
+    const Key key(font_key, font_name);
+    if (const auto it = facts_.find(key); it != facts_.end()) return it->second;
+    const std::map<Key, FontFacts>& form = document_->FormFonts();
+    if (const auto it = form.find(key); it != form.end()) return it->second;
+    FontFacts unlisted;
+    unlisted.written_name = font_name;
+    return facts_.emplace(key, std::move(unlisted)).first->second;
   }
 
   const std::map<Key, FontProgram>& fonts() const { return fonts_; }
 
  private:
+  DocumentPages* document_;
   std::map<Key, FontFacts> facts_;
   std::map<Key, FontProgram> fonts_;
 };
@@ -1889,7 +1924,7 @@ grpc::Status QparseServiceImpl::ParseTo(
 
         // Which program each of the page's fonts draws with, so a cell and
         // its program get the same font id, and which fonts embed one.
-        PageFonts page_fonts(loaded.pages->Fonts(i));
+        PageFonts page_fonts(loaded.pages.get(), i);
         if (want_fonts || want_programs) {
           decoder->get_instructions().iterate_over_instructions(page_fonts);
         }

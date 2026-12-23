@@ -28,8 +28,8 @@ with `page_space = PAGE_SPACE_CROP_BOX` and carries the page's true
 `/Rotate` and its MediaBox and CropBox as stored.
 A font id names one font for the whole stream: a cell's `font_id` is the
 id of the `EmbeddedFont` that carries its program, and two subsets that
-share a name but not a program get two ids. `PDF_FAMILY_FONTS` sends the
-font table; programs are decoded and sent, once each, only when
+share a name but not a program, a kind, a family or flags get two ids. `PDF_FAMILY_FONTS` sends the
+font table; programs are decoded and sent, once for each font, only when
 `PDF_FAMILY_EMBEDDED_FONTS` is requested. A `FontRef` is marked
 `embedded` whenever its font dictionary carries a program (`/FontFile`,
 `/FontFile2` or `/FontFile3`), whether or not the call decodes it. Its
@@ -307,7 +307,8 @@ The engine puts U+FFFD for each such byte, which makes two fonts named
 in a legacy encoding one font to it. A `FontRef` therefore carries the
 name as the document writes it, read from the font dictionary, and the
 engine's form is only the key a cell's font is found by. A font that
-only an annotation's appearance brings keeps the engine's form.
+neither the page, its annotations' appearances nor the form's default
+resources list keeps the engine's form.
 
 ## Document metadata
 

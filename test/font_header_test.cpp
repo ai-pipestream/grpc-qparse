@@ -42,17 +42,8 @@ std::string Stream(const std::string& data) {
          "\nendstream";
 }
 
-// A one-page PDF that draws one line in /F1. Object 5 is the font; its other
-// objects follow from 6.
-std::string FontPdf(const std::vector<std::string>& font_objects) {
-  std::vector<std::string> objects = {
-      "<< /Type /Catalog /Pages 2 0 R >>",
-      "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
-      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R "
-      "/Resources << /Font << /F1 5 0 R >> >> >>",
-      Stream("BT /F1 18 Tf 72 700 Td (AB) Tj ET"),
-  };
-  objects.insert(objects.end(), font_objects.begin(), font_objects.end());
+// The PDF of these objects, numbered from 1, the catalog.
+std::string Pdf(const std::vector<std::string>& objects) {
   std::string out = "%PDF-1.7\n";
   std::string xref = "0000000000 65535 f \n";
   for (std::size_t i = 0; i < objects.size(); ++i) {
@@ -67,10 +58,25 @@ std::string FontPdf(const std::vector<std::string>& font_objects) {
          " /Root 1 0 R >>\nstartxref\n" + start + "\n%%EOF\n";
 }
 
+// A one-page PDF that draws one line in /F1. Object 5 is the font; its other
+// objects follow from 6.
+std::string FontPdf(const std::vector<std::string>& font_objects) {
+  std::vector<std::string> objects = {
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R "
+      "/Resources << /Font << /F1 5 0 R >> >> >>",
+      Stream("BT /F1 18 Tf 72 700 Td (AB) Tj ET"),
+  };
+  objects.insert(objects.end(), font_objects.begin(), font_objects.end());
+  return Pdf(objects);
+}
+
 struct ParseResult {
   grpc::Status status;
   pdfv1::LoadStatus load_status = pdfv1::LOAD_STATUS_UNSPECIFIED;
   std::vector<pdfv1::FontRef> fonts;
+  std::vector<uint32_t> cell_fonts;  // Each cell's font_id, in order.
   uint64_t font_count = 0;
   std::string pages;  // The page inventory and every page chunk, serialized.
   int cells = 0;
@@ -94,6 +100,9 @@ ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
     } else if (message.has_page()) {
       result.pages += message.page().SerializeAsString();
       result.cells += message.page().text_cells_size();
+      for (const auto& cell : message.page().text_cells()) {
+        result.cell_fonts.push_back(cell.font_id());
+      }
     } else if (message.has_fonts()) {
       for (const auto& font : message.fonts().fonts()) {
         result.fonts.push_back(font);
@@ -236,6 +245,89 @@ void CheckFontFacts(pdfv1::PdfBackendService::Stub* stub,
   }
 }
 
+// Checks which font each text cell points at, in the order of the cells.
+void CheckCellFonts(pdfv1::PdfBackendService::Stub* stub,
+                    const std::string& name,
+                    const std::vector<std::string>& objects,
+                    const std::vector<FontCase>& cells) {
+  const ParseResult result = Parse(
+      stub, Pdf(objects), {pdfv1::PDF_FAMILY_TEXT_CELLS, pdfv1::PDF_FAMILY_FONTS});
+  Check(result.status.ok(), name + ": Parse is OK");
+  Check(result.cell_fonts.size() == cells.size(),
+        name + ": text cells, got " + std::to_string(result.cell_fonts.size()));
+  if (result.cell_fonts.size() != cells.size()) return;
+  for (std::size_t i = 0; i < cells.size(); ++i) {
+    const pdfv1::FontRef* font = nullptr;
+    for (const auto& ref : result.fonts) {
+      if (ref.font_id() == result.cell_fonts[i]) font = &ref;
+    }
+    Check(font != nullptr, name + ": a cell's font is in the font table");
+    if (font != nullptr) CheckFont(*font, cells[i]);
+  }
+}
+
+void CheckSharedNames(pdfv1::PdfBackendService::Stub* stub) {
+  // One name for a simple and a composite font, as word processors write it.
+  std::vector<std::string> objects = {
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+      "<< /Type /Page /Parent 2 0 R /Contents 4 0 R "
+      "/Resources << /Font << /F1 5 0 R /F2 9 0 R >> >> >>",
+      Stream("BT /F2 18 Tf 72 700 Td (AB) Tj ET "
+             "BT /F1 18 Tf 72 600 Td (AB) Tj ET"),
+  };
+  for (const std::string& object : Type0Font("", "/Flags 4")) {
+    objects.push_back(object);
+  }
+  objects.push_back("<< /Type /Font /Subtype /TrueType /BaseFont "
+                    "/ABCDEF+Demo-Bd /FontDescriptor 10 0 R" + kSimple + " >>");
+  objects.push_back(Descriptor("/Flags 32"));
+  CheckCellFonts(stub, "one name for two fonts", objects,
+                 {{"the simple font", {}, pdfv1::FONT_KIND_TRUETYPE, 32, {}},
+                  {"the composite font", {}, pdfv1::FONT_KIND_TYPE0, 4, {}}});
+}
+
+// The font of an annotation's appearance: listed by the appearance itself,
+// or only by the form's default resources. Its text is a form field and
+// not a cell. Page 2 draws with the same font.
+void CheckAnnotationFonts(pdfv1::PdfBackendService::Stub* stub) {
+  const std::string fonts = "/Font << /F1 5 0 R >>";
+  const std::string content = "BT /F1 12 Tf 5 5 Td (AB) Tj ET";
+  for (const bool listed : {true, false}) {
+    const FontCase bold{listed ? "a font of an appearance" : "a font of the form",
+                        {}, pdfv1::FONT_KIND_TYPE1, 262208, "Ann"};
+    const std::string own = listed ? fonts : "";
+    const std::vector<std::string> objects = {
+         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] /DR << " +
+             std::string(listed ? "" : fonts) + " >> >> >>",
+         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 "
+         "/MediaBox [0 0 612 792] >>",
+         "<< /Type /Page /Parent 2 0 R /Contents 10 0 R /Resources << >> "
+         "/Annots [8 0 R] >>",
+         "<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Resources << " + fonts +
+             " >> >>",
+         SimpleFont("Type1"), Descriptor("/Flags 262208 /FontFamily (Ann)"),
+         Stream(content),
+         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (AB) /F 4 "
+         "/DA (/F1 12 Tf 0 g) /Rect [72 700 172 720] /AP << /N 9 0 R >> >>",
+         "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << " +
+             own + " >> /Length " + std::to_string(content.size()) +
+             " >>\nstream\n" + content + "\nendstream",
+         Stream(" ")};
+    const ParseResult result = Parse(
+        stub, Pdf(objects),
+        {pdfv1::PDF_FAMILY_TEXT_CELLS, pdfv1::PDF_FAMILY_FONTS});
+    Check(result.status.ok(), bold.name + ": Parse is OK");
+    Check(result.fonts.size() == 1 && result.font_count == 1,
+          bold.name + ": one font for both pages, got " +
+              std::to_string(result.fonts.size()));
+    for (const auto& font : result.fonts) CheckFont(font, bold);
+    Check(result.cell_fonts.size() == 1 && result.fonts.size() == 1 &&
+              result.cell_fonts[0] == result.fonts[0].font_id(),
+          bold.name + ": page 2's cell has that font");
+  }
+}
+
 pdfv1::LoadStatus ProbeStatus(pdfv1::PdfBackendService::Stub* stub,
                               const std::string& data,
                               const std::string& name) {
@@ -342,6 +434,8 @@ int main(int argc, char** argv) {
                           grpc::InsecureChannelCredentials()));
 
   CheckFontFacts(stub.get(), fixtures);
+  CheckSharedNames(stub.get());
+  CheckAnnotationFonts(stub.get());
   CheckHeaderOffsets(stub.get(), hello);
 
   server->Shutdown();
