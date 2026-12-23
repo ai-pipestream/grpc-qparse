@@ -27,7 +27,7 @@ void ResourceWalk::Queue(QPDFObjectHandle owner) {
   // The stream is what is remembered, not its dictionary: that one is
   // direct, and a stream can name itself.
   if (!owner.isStream() && !owner.isDictionary()) return;
-  if (!FirstVisit(&seen_, owner)) return;
+  if (!FirstVisit(&seen_owners_, owner)) return;
   if (owner.isStream()) owner = owner.getDict();
   pending_.push_back(owner.getKey("/Resources"));
 }
@@ -36,7 +36,7 @@ void ResourceWalk::Run() {
   while (!pending_.empty()) {
     QPDFObjectHandle current = pending_.back();
     pending_.pop_back();
-    if (!current.isDictionary() || !FirstVisit(&seen_, current)) continue;
+    if (!current.isDictionary() || !FirstVisit(&seen_resources_, current)) continue;
     found_.push_back(current);
     for (const char* category : {"/Font", "/XObject", "/Pattern"}) {
       QPDFObjectHandle entries = current.getKey(category);

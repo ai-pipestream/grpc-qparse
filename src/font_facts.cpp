@@ -9,12 +9,6 @@ namespace pdfv1 = ai::protomolt::parse::pdf::v1;
 
 namespace {
 
-std::optional<std::string> NameOrString(QPDFObjectHandle object) {
-  if (object.isName()) return object.getName();
-  if (object.isString()) return object.getUTF8Value();
-  return std::nullopt;
-}
-
 QPDFObjectHandle DescendantFont(QPDFObjectHandle font) {
   QPDFObjectHandle descendants = DictionaryKey(font, "/DescendantFonts");
   if (descendants.isArray() && descendants.getArrayNItems() > 0) {
@@ -72,6 +66,12 @@ std::optional<uint32_t> FlagsIn(QPDFObjectHandle descriptor) {
 }
 
 }  // namespace
+
+std::optional<std::string> NameOrString(QPDFObjectHandle object) {
+  if (object.isName()) return object.getName();
+  if (object.isString()) return object.getUTF8Value();
+  return std::nullopt;
+}
 
 QPDFObjectHandle DictionaryKey(QPDFObjectHandle dictionary, const char* key) {
   return dictionary.isDictionary() ? dictionary.getKey(key)

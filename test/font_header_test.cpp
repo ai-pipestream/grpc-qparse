@@ -341,6 +341,15 @@ void CheckResourceWalk(pdfv1::PdfBackendService::Stub* stub) {
       {"a state that is not drawn has another font", "", "",
        "/AS /On /AP << /N << /Off 9 0 R /On 10 0 R >> >>",
        {Form("/Font << /F1 11 0 R >>"), plain}},
+      {"a state named by a string", "", "",
+       "/AS (/On) /AP << /N << /Off 9 0 R /On 10 0 R >> >>",
+       {Form("/Font << /F1 11 0 R >>"), plain}},
+      {"resources that are also listed as a font", "/Font << /F0 9 0 R >>", "",
+       "/AP << /N 10 0 R >>",
+       {"<< " + font + ">>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources "
+        "9 0 R /Length 30 >>\nstream\nBT /F1 12 Tf 5 5 Td (AB) Tj ET\n"
+        "endstream"}},
       {"a form of the page that names itself",
        font + "/XObject << /Me 9 0 R >>", "", "", {self, plain}},
       {"a form of the default resources that names itself", "",
@@ -380,6 +389,41 @@ void CheckResourceWalk(pdfv1::PdfBackendService::Stub* stub) {
     for (const auto& ref : result.fonts) {
       CheckFont(ref, {c.name, {}, pdfv1::FONT_KIND_TYPE1, 262208, "Ann"});
     }
+  }
+}
+
+// An image over the pixel budget is refused before it is decoded, also
+// when the dictionary that lists it is first met in another role.
+void CheckHiddenImage(pdfv1::PdfBackendService::Stub* stub) {
+  const auto form = [](const std::string& resources,
+                       const std::string& content) {
+    return "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources " +
+           resources + " /Length " + std::to_string(content.size()) +
+           " >>\nstream\n" + content + "\nendstream";
+  };
+  for (const std::string role : {"/Font", "/XObject", "/Pattern"}) {
+    grpc::ClientContext ctx;
+    pdfv1::RenderRequest request;
+    request.mutable_document()->set_data(
+        Pdf({"<< /Type /Catalog /Pages 2 0 R >>",
+             "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+             "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << "
+             "/XObject << /A 6 0 R /B 7 0 R /C 8 0 R >> >> >>",
+             Stream("/A Do"),
+             "<< /Type /XObject /Subtype /Image /Width 12000 /Height 12000 "
+             "/ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\n"
+             "stream\n0\nendstream",
+             form("9 0 R", "q 100 0 0 100 10 10 cm /Im Do Q"),
+             form("<< " + role + " << /E 9 0 R >> >>", " "),
+             form("<< /XObject << /S 6 0 R >> >>", " "),
+             "<< /XObject << /Im 5 0 R >> >>"}));
+    request.set_dpi(72.0);
+    auto reader = stub->Render(&ctx, request);
+    pdfv1::RenderResponse message;
+    while (reader->Read(&message)) {
+    }
+    Check(reader->Finish().error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED,
+          "an oversized image is refused, its dictionary listed in " + role);
   }
 }
 
@@ -534,6 +578,7 @@ int main(int argc, char** argv) {
   CheckLegacyKey(stub.get());
   CheckAnnotationFonts(stub.get());
   CheckResourceWalk(stub.get());
+  CheckHiddenImage(stub.get());
   CheckHeaderOffsets(stub.get(), hello);
 
   server->Shutdown();

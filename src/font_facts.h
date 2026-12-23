@@ -39,6 +39,10 @@ FontFacts ReadFontFacts(QPDFObjectHandle font);
 // for one (page_font.h init_font_program).
 std::vector<QPDFObjectHandle> ProgramStreamsOf(QPDFObjectHandle font);
 
+// The text of a name, slash included, or of a string: the engine takes
+// either where a document should have a name.
+std::optional<std::string> NameOrString(QPDFObjectHandle object);
+
 // The value under key, or null when the object is no dictionary.
 QPDFObjectHandle DictionaryKey(QPDFObjectHandle dictionary, const char* key);
 

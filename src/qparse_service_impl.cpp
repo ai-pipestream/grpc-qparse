@@ -800,9 +800,9 @@ class DocumentPages {
       for (QPDFObjectHandle annotation : annotations.aitems()) {
         QPDFObjectHandle drawn =
             DictionaryKey(DictionaryKey(annotation, "/AP"), "/N");
-        const QPDFObjectHandle state = DictionaryKey(annotation, "/AS");
-        if (drawn.isDictionary() && state.isName()) {
-          drawn = drawn.getKey(state.getName());
+        const auto state = NameOrString(DictionaryKey(annotation, "/AS"));
+        if (drawn.isDictionary() && state.has_value()) {
+          drawn = drawn.getKey(*state);
         }
         if (drawn.isStream()) walk.AddContent(drawn);
       }
