@@ -28,11 +28,14 @@ with `page_space = PAGE_SPACE_CROP_BOX` and carries the page's true
 `/Rotate` and its MediaBox and CropBox as stored.
 A font id names one font for the whole stream: a cell's `font_id` is the
 id of the `EmbeddedFont` that carries its program, and two subsets that
-share a name but not a program get two ids. `PDF_FAMILY_FONTS` sends the
-font table; programs are decoded and sent, once each, only when
+share a name but not a program, a kind, a family or flags get two ids. `PDF_FAMILY_FONTS` sends the
+font table; programs are decoded and sent, once for each font, only when
 `PDF_FAMILY_EMBEDDED_FONTS` is requested. A `FontRef` is marked
 `embedded` whenever its font dictionary carries a program (`/FontFile`,
-`/FontFile2` or `/FontFile3`), whether or not the call decodes it.
+`/FontFile2` or `/FontFile3`), whether or not the call decodes it. Its
+`kind` is the dictionary's `/Subtype`, and `descriptor_flags` and `family`
+are the font descriptor's `/Flags` and `/FontFamily`; what a Type0 font does
+not have itself is read from its descendant. A font without a descriptor has neither.
 
 A document that does not open gets the typed verdict qpdf's error code
 gives: `LOAD_STATUS_PASSWORD_REQUIRED` for an encrypted file opened
@@ -41,6 +44,8 @@ given does not open it, `LOAD_STATUS_UNSUPPORTED_ENCRYPTION` for a
 security handler, `/V` or `/R` qpdf does not implement,
 `LOAD_STATUS_CORRUPT` for damage qpdf cannot recover from, and
 `LOAD_STATUS_ENGINE_ERROR` for anything else.
+A `%PDF-` header may start anywhere in the first 1024 bytes, as qpdf allows;
+without one there the verdict is `LOAD_STATUS_NOT_PDF`.
 
 The engine is safe to use concurrently through independent per-request
 decoder instances, so the service is plain thread-per-request; there is no
@@ -302,7 +307,8 @@ The engine puts U+FFFD for each such byte, which makes two fonts named
 in a legacy encoding one font to it. A `FontRef` therefore carries the
 name as the document writes it, read from the font dictionary, and the
 engine's form is only the key a cell's font is found by. A font that
-only an annotation's appearance brings keeps the engine's form.
+neither the page, its annotations' appearances nor the form's default
+resources list keeps the engine's form.
 
 ## Document metadata
 
