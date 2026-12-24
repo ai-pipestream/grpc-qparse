@@ -43,6 +43,32 @@ env:
   HUB_REPO: docker.io/pipestreamai/grpc-qparse
 
 jobs:
+  # Says whether the push is more than documentation. A tag and a manual run
+  # have nothing to compare with and always publish.
+  changes:
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
+    outputs:
+      image: ${{ steps.changes.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look for changes that are not documentation
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not the push before this one: its own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
+
   version:
     # Images publish from GitHub, the fleet's publishing forge; the Forgejo
     # mirror of this workflow does not push a second copy.
@@ -73,9 +99,9 @@ jobs:
   build:
     # Images publish from GitHub, the fleet's publishing forge; the Forgejo
     # mirror of this workflow does not push a second copy.
-    if: ${{ github.server_url == 'https://github.com' }}
+    if: ${{ github.server_url == 'https://github.com' && needs.changes.outputs.image == 'true' }}
     name: Build ${{ matrix.platform }}
-    needs: version
+    needs: [version, changes]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -155,10 +181,10 @@ jobs:
 
   publish:
     name: Publish the manifest list
-    needs: [version, build]
+    needs: [version, build, changes]
     # One tag set, so a missing leg must not tag an incomplete index: only
     # assemble when every leg passed its build and smoke gate.
-    if: ${{ github.server_url == 'https://github.com' && (!cancelled() && needs.build.result == 'success') }}
+    if: ${{ github.server_url == 'https://github.com' && (!cancelled() && needs.build.result == 'success') && needs.changes.outputs.image == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -176,8 +202,14 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Look for newer code on main
+        id: newer
+        env:
+          MAIN: main
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Create the manifest list and prove it
         env:
+          LATEST: ${{ steps.newer.outputs.latest }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail

@@ -3,18 +3,58 @@
 # the same thing; the smoke test then boot-proofs the runtime image.
 name: ci
 
+# scripts/ci-plan.sh says how much of this a change needs: a pull request into
+# develop runs none of it, because the smallest build here compiles gRPC first,
+# and the tests and the image run on develop.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+    # edited: one that is moved to another base needs another plan.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
-# The jobs only read the repository; the token gets nothing more.
 permissions:
   contents: read
 
+# A newer push replaces the run it supersedes. Not on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.plan.outputs.tests }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # The plan compares a merge with its parents.
+      - name: Test the plan's script
+        run: scripts/test/ci-plan-test.sh
+      - name: Test the script that names the images
+        run: scripts/test-publish-manifests.sh
+      - name: Decide what runs
+        id: plan
+        env:
+          MAIN: main
+          EVENT: ${{ github.event_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
+
   image:
+    needs: plan
+    if: ${{ needs.plan.outputs.image == 'true' }}
     name: image ${{ matrix.arch }}
     # ubuntu-24.04-arm is GitHub's hosted arm64 runner and, on Forgejo, the
     # project's Raspberry Pis: both native, so no leg needs QEMU.
