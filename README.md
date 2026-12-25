@@ -62,6 +62,28 @@ than the queue timeout, and then fails `RESOURCE_EXHAUSTED`. `Probe` and
 | `GRPC_QPARSE_MAX_CONCURRENT_CALLS` | half the cores, at least 2 | `Parse` and `Render` calls running at once; unset, 0 or unparseable keeps the default. Lower it when the container has less than about 2 GiB per call. |
 | `GRPC_QPARSE_QUEUE_TIMEOUT_S` | 300 | Seconds a call waits for a slot; 0 leaves only the client's deadline. A value that is not whole seconds up to 604800 (a week) keeps the default. |
 
+Every `Probe`, `Parse`, `Render` and `ParseStream` writes one line to stderr
+when it ends, and so does each request of a `ParseStream`
+(`rpc=ParseStream.Parse`, `rpc=ParseStream.Render`):
+
+```
+2026-12-25T17:20:31.482Z grpc-qparse rpc=Parse doc_id=test-42 pages=8 range=0-8 cells=59 shapes=9 images=8 links=0 fields=0 rasters=0 pixels=0 decoded=8 skipped=0 bytes=10240 sha256=- load=LOAD_STATUS_OK status=OK slot_wait_ms=0.0 open_ms=0.4 decode_ms=11.2 decode_resources_ms=8.1 decode_contents_ms=1.9 raster_ms=0.0 write_ms=0.2 total_ms=12.1
+```
+
+`doc_id` is the request's, with spaces and the like as `%XX`; `sha256` is the
+first 12 digits of the request's; `skipped` counts the pages a `Parse` gives
+without their content. `decode_ms` is the time from a page's content to its
+items, and includes the engine's two parts, `decode_resources_ms` and
+`decode_contents_ms`. The
+lines are written by a thread of their own, so a call never waits for
+whoever reads stderr: when nobody does, lines past a bound are dropped and
+later counted as `calls_not_logged`. The error line of a skipped page or a
+failed `Render` ends with the same `doc_id` and `sha256`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GRPC_QPARSE_LOG_CALLS` | on | `off` writes no line per call. A client that asks for one page a call gets a line for every page. |
+
 ## Build and test
 
 ```bash

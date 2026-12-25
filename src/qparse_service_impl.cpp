@@ -35,6 +35,7 @@
 #include "lzw_filter.h"
 #include "pdf_header.h"
 #include "qpdf_readers.h"
+#include "render_background.h"
 #include "resource_walk.h"
 #include "sha256.h"
 #include "valid_utf8.h"
@@ -936,6 +937,24 @@ void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
   if (out->status == pdfv1::LOAD_STATUS_OK) out->pages = std::move(pages);
 }
 
+// Resolves and opens a call's document. The verdict is in out->status; a
+// request that names no document at all fails the call.
+grpc::Status OpenDocument(const pdfv1::PdfDocument& request,
+                          const std::shared_ptr<std::string>& stream_bytes,
+                          DocumentCache* cache, CallRecord* record,
+                          LoadedDocument* out) {
+  Stopwatch opening(&record->open);
+  const ResolveOutcome outcome =
+      ResolveRequestBytes(request, stream_bytes, cache, out);
+  if (outcome == ResolveOutcome::kInvalidArgument) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, out->detail);
+  }
+  if (outcome == ResolveOutcome::kOk) LoadDocument(request, out);
+  record->load = out->status;
+  if (out->pages != nullptr) record->pages = out->pages->page_count();
+  return grpc::Status::OK;
+}
+
 void FillCapabilities(const LoadedDocument& loaded,
                       pdfv1::BackendCapabilities* caps) {
   caps->set_backend_name(kBackendName);
@@ -1254,101 +1273,6 @@ void FillPixels(const std::vector<uint8_t>& rgba, uint32_t width,
   }
 }
 
-// Leaves a one-pixel canvas in this thread's pool in place of the last
-// one: a renderer hands its canvas to the pool when it is destroyed.
-void ReleasePooledCanvas() {
-  pdflib::render_config config;
-  config.scale = 1.0f;
-  config.glyph_bbox_cache_capacity = 0;
-  pdflib::renderer<pdflib::BLEND2D> release(config);
-  pdflib::size_instruction size;
-  size.media_bbox = {0.0, 0.0, 1.0, 1.0};
-  size.crop_bbox = size.media_bbox;
-  release.set_size(size);
-}
-
-// The request's background components, each a finite number; NaN or an
-// infinity cannot be laid down as a color.
-grpc::Status CheckBackground(const pdfv1::RenderRequest& request) {
-  if (!request.has_background()) return grpc::Status::OK;
-  const pdfv1::Color& c = request.background();
-  for (double v : {c.red(), c.green(), c.blue(), c.alpha()}) {
-    if (!std::isfinite(v)) {
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          "background components must be finite numbers");
-    }
-  }
-  return grpc::Status::OK;
-}
-
-// The request's background as a fill the rasterizer paints before any page
-// item: the page's CropBox, a point wider on every side so no edge pixel is
-// left partly covered. Components are clamped to [0, 1]. The canvas starts
-// opaque white (blend2d_renderer.h set_size) and the raster carries no
-// transparency, so a background with alpha below 1 lands on that white,
-// the way a translucent page shows on a white sheet. nullopt when the
-// request sets none, which keeps the plain white canvas.
-std::optional<pdflib::shape_instruction> BackgroundFill(
-    const pdfv1::RenderRequest& request, const PageGeometry& geometry) {
-  if (!request.has_background()) return std::nullopt;
-  const pdfv1::Color& c = request.background();
-  auto to_byte = [](double v) {
-    return static_cast<int>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
-  };
-  const std::array<int, 3> rgb = {to_byte(c.red()), to_byte(c.green()),
-                                  to_byte(c.blue())};
-  const double x0 = geometry.crop_box[0] - 1.0;
-  const double y0 = geometry.crop_box[1] - 1.0;
-  const double x1 = geometry.crop_box[2] + 1.0;
-  const double y1 = geometry.crop_box[3] + 1.0;
-  std::vector<pdflib::shape_subpath> rect;
-  rect.emplace_back(
-      x0, y0,
-      std::vector<pdflib::shape_segment_op>(3, pdflib::SEGMENT_LINE_TO),
-      std::vector<double>{x1, x1, x0}, std::vector<double>{y0, y1, y1},
-      pdflib::CLOSED, pdflib::RECTANGLE);
-  return pdflib::shape_instruction(
-      std::move(rect), pdflib::SHAPE_PAINT_FILL, pdflib::SHAPE_FILL_NONZERO,
-      /*line_width=*/0.0, /*line_cap=*/0, /*line_join=*/0,
-      /*miter_limit=*/10.0, /*dash_array=*/{}, /*dash_phase=*/0.0, rgb, rgb,
-      /*stroke_alpha=*/1.0, std::clamp(c.alpha(), 0.0, 1.0));
-}
-
-// Hands the page's instructions to the rasterizer, painting the background
-// fill, when there is one, right after the canvas is sized and so beneath
-// every page item. Duck-typed against
-// pdf_render_instructions::iterate_over_instructions.
-class BackgroundPainter {
- public:
-  BackgroundPainter(pdflib::renderer<pdflib::BLEND2D>& renderer,
-                    std::optional<pdflib::shape_instruction> background)
-      : renderer_(renderer), background_(std::move(background)) {}
-
-  void set_size(pdflib::size_instruction& instr) {
-    renderer_.set_size(instr);
-    if (background_.has_value()) renderer_.render_shape(*background_);
-  }
-  void render_text(pdflib::text_instruction& instr) {
-    renderer_.render_text(instr);
-  }
-  void render_widget(pdflib::text_widget_instruction& instr) {
-    renderer_.render_widget(instr);
-  }
-  void render_bitmap(pdflib::bitmap_instruction& instr) {
-    renderer_.render_bitmap(instr);
-  }
-  void render_shape(pdflib::shape_instruction& instr) {
-    renderer_.render_shape(instr);
-  }
-  void render_shading(pdflib::shading_instruction& instr) {
-    renderer_.render_shading(instr);
-  }
-
- private:
-  pdflib::renderer<pdflib::BLEND2D>& renderer_;
-  std::optional<pdflib::shape_instruction> background_;
-};
-
 // The page-level families, the ones that need a page decoded.
 bool WantPageItems(const pdfv1::ParseRequest& request) {
   for (pdfv1::PdfFamily family :
@@ -1424,7 +1348,7 @@ grpc::Status RenderPageFailure(
     grpc::StatusCode code = grpc::StatusCode::INTERNAL) {
   const std::string message = "Render failed on page " + std::to_string(index) +
                               ": " + PrintableAscii(reason, 320);
-  LOG_S(ERROR) << message;
+  LOG_S(ERROR) << message << CurrentCallTag();
   return grpc::Status(code, message);
 }
 
@@ -1441,7 +1365,7 @@ grpc::Status RasterizePage(pdflib::pdf_decoder<pdflib::PAGE>& decoder,
   decoder.get_instructions().add_size_instruction(size);
   try {
     pdflib::renderer<pdflib::BLEND2D> rnd(render_cfg);
-    BackgroundPainter painter(rnd, BackgroundFill(request, geometry));
+    BackgroundPainter painter(rnd, BackgroundFill(request, geometry.crop_box));
     decoder.get_instructions().iterate_over_instructions(painter);
     auto canvas = rnd.get_canvas();
     const auto& shape = rnd.get_shape();
@@ -1472,6 +1396,19 @@ void AddPageWarning(pdfv1::ParseTrailer* trailer, int page_index,
   warning->set_message(message);
 }
 
+// Adds what the engine timed of one page's decode, and the page itself.
+void AddEngineTimes(const pdflib::pdf_decoder<pdflib::PAGE>& decoder,
+                    CallRecord* record) {
+  const pdflib::pdf_timings& timings = decoder.get_timings();
+  auto time = [&timings](const std::string& key) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::duration<double>(timings.get_sum(key)));
+  };
+  record->engine_resources += time(pdflib::pdf_timings::KEY_DECODE_RESOURCES);
+  record->engine_contents += time(pdflib::pdf_timings::KEY_DECODE_CONTENTS);
+  ++record->decoded;
+}
+
 // What a page with no usable /MediaBox is told, in Parse and in Render.
 constexpr char kGuessedMediaBox[] =
     "the page stores no usable /MediaBox; it is sized as US Letter (612 x 792 "
@@ -1480,6 +1417,14 @@ constexpr char kGuessedMediaBox[] =
 // The most pages a Parse lists one by one for a fault every page of a
 // damaged document can share; the rest are counted.
 constexpr int kMaxPagesListed = 16;
+
+// Counts a page Parse gives without its content, and says so in the log for
+// the first of a call; the call's own line has the count of all.
+void LogSkippedPage(int index, const std::string& reason, CallRecord* record) {
+  if (++record->skipped > kMaxPagesListed) return;
+  LOG_S(ERROR) << "Parse skipped page " << index << ": "
+               << PrintableAscii(reason, 320) << CurrentCallTag();
+}
 
 // What the link reader left out of a page, as warnings on that page.
 void AddLinkWarnings(const LinksRead& read, int page_index,
@@ -1569,6 +1514,9 @@ void AddQpdfWarnings(const std::vector<QPDFExc>& said,
 template <typename Message>
 bool Send(MessageSink<Message>* writer, Message* message) {
   MakeStringsValidUtf8(message);
+  CallRecord* record = CallLog::Current();
+  std::chrono::nanoseconds elsewhere{0};
+  Stopwatch writing(record != nullptr ? &record->write : &elsewhere);
   return writer->Write(*message);
 }
 
@@ -1625,19 +1573,16 @@ void InitEngine(const std::string& resources_dir,
 grpc::Status QparseServiceImpl::Probe(grpc::ServerContext* /*context*/,
                                       const pdfv1::ProbeRequest* request,
                                       pdfv1::ProbeResponse* response) {
+  CallLog log("Probe", request->document());
   LoadedDocument loaded;
-  switch (ResolveDocumentBytes(request->document(), &cache_, &loaded)) {
-    case ResolveOutcome::kInvalidArgument:
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, loaded.detail);
-    case ResolveOutcome::kVerdict:
-      break;
-    case ResolveOutcome::kOk:
-      LoadDocument(request->document(), &loaded);
-      break;
+  if (grpc::Status opened = OpenDocument(request->document(), nullptr, &cache_,
+                                         &log.record(), &loaded);
+      !opened.ok()) {
+    return log.Finish(opened);
   }
   FillCapabilities(loaded, response->mutable_capabilities());
   MakeStringsValidUtf8(response);
-  return grpc::Status::OK;
+  return log.Finish(grpc::Status::OK);
 }
 
 grpc::Status QparseServiceImpl::Parse(
@@ -1647,9 +1592,26 @@ grpc::Status QparseServiceImpl::Parse(
   return ParseTo(context, request, nullptr, &sink);
 }
 
+grpc::Status QparseServiceImpl::Admit(grpc::ServerContext* context,
+                                      CallRecord* record,
+                                      CallSlots::Slot* slot) {
+  Stopwatch waiting(&record->slot_wait);
+  return slots_.Acquire(context, slot);
+}
+
 grpc::Status QparseServiceImpl::ParseTo(
     grpc::ServerContext* context, const pdfv1::ParseRequest* request,
     const std::shared_ptr<std::string>& stream_bytes,
+    MessageSink<pdfv1::ParseResponse>* writer) {
+  CallLog log(stream_bytes == nullptr ? "Parse" : "ParseStream.Parse",
+              request->document());
+  return log.Finish(
+      ParseRecorded(context, request, stream_bytes, &log.record(), writer));
+}
+
+grpc::Status QparseServiceImpl::ParseRecorded(
+    grpc::ServerContext* context, const pdfv1::ParseRequest* request,
+    const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
     MessageSink<pdfv1::ParseResponse>* writer) {
   if (request->has_pages()) {
     if (grpc::Status range = CheckPageRange(request->pages()); !range.ok()) {
@@ -1657,18 +1619,14 @@ grpc::Status QparseServiceImpl::ParseTo(
     }
   }
   CallSlots::Slot slot;
-  if (grpc::Status admitted = slots_.Acquire(context, &slot); !admitted.ok()) {
+  if (grpc::Status admitted = Admit(context, record, &slot); !admitted.ok()) {
     return admitted;
   }
   LoadedDocument loaded;
-  switch (ResolveRequestBytes(request->document(), stream_bytes, &cache_, &loaded)) {
-    case ResolveOutcome::kInvalidArgument:
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, loaded.detail);
-    case ResolveOutcome::kVerdict:
-      break;
-    case ResolveOutcome::kOk:
-      LoadDocument(request->document(), &loaded);
-      break;
+  if (grpc::Status opened = OpenDocument(request->document(), stream_bytes,
+                                         &cache_, record, &loaded);
+      !opened.ok()) {
+    return opened;
   }
   const int page_count =
       loaded.status == pdfv1::LOAD_STATUS_OK ? loaded.pages->page_count() : 0;
@@ -1782,6 +1740,8 @@ grpc::Status QparseServiceImpl::ParseTo(
 
   const PageSpan span =
       SelectPages(request->has_pages(), request->pages(), page_count);
+  record->range_begin = span.begin;
+  record->range_end = span.end;
 
   const bool want_fonts = WantFamily(*request, pdfv1::PDF_FAMILY_FONTS);
   const bool want_programs =
@@ -1805,6 +1765,7 @@ grpc::Status QparseServiceImpl::ParseTo(
     std::vector<pdfv1::EmbeddedFont> embedded;
     uint64_t page_cells = 0;
     bool content_skipped = false;
+    bool content_missing = false;
 
     // Links and form fields come from the page's annotations, not from the
     // engine's decode of its content, so a page the engine cannot decode
@@ -1849,11 +1810,15 @@ grpc::Status QparseServiceImpl::ParseTo(
         AddPageWarning(trailer, i,
                        "content stream does not decode, the page's content "
                        "is missing: " + *undecodable);
+        LogSkippedPage(i, *undecodable, record);
+        content_missing = true;
       }
       try {
         ++decoded_pages_;
+        Stopwatch decoding(&record->decode);
         std::shared_ptr<pdflib::pdf_decoder<pdflib::PAGE>> decoder =
             loaded.pages->Decode(i, config);
+        AddEngineTimes(*decoder, record);
         const std::array<double, 4> media =
             decoder->get_page_dimension().get_media_bbox();
         const std::array<double, 4>& crop =
@@ -1903,6 +1868,7 @@ grpc::Status QparseServiceImpl::ParseTo(
         // entry the client has not seen.
         AddPageWarning(trailer, i,
                        std::string("page skipped: ") + e.what());
+        if (!content_missing) LogSkippedPage(i, e.what(), record);
         chunk->clear_text_cells();
         chunk->clear_shapes();
         chunk->clear_images();
@@ -1920,6 +1886,11 @@ grpc::Status QparseServiceImpl::ParseTo(
     counts[pdfv1::PDF_FAMILY_HYPERLINKS] += chunk->hyperlinks_size();
     counts[pdfv1::PDF_FAMILY_FORM_FIELDS] += chunk->form_fields_size();
     counts[pdfv1::PDF_FAMILY_VECTOR_SHAPES] += chunk->shapes_size();
+    record->cells += page_cells;
+    record->images += static_cast<uint64_t>(chunk->images_size());
+    record->links += static_cast<uint64_t>(chunk->hyperlinks_size());
+    record->fields += static_cast<uint64_t>(chunk->form_fields_size());
+    record->shapes += static_cast<uint64_t>(chunk->shapes_size());
     if (new_fonts.fonts_size() > 0) {
       counts[pdfv1::PDF_FAMILY_FONTS] +=
           static_cast<uint64_t>(new_fonts.fonts_size());
@@ -1977,6 +1948,16 @@ grpc::Status QparseServiceImpl::RenderTo(
     grpc::ServerContext* context, const pdfv1::RenderRequest* request,
     const std::shared_ptr<std::string>& stream_bytes,
     MessageSink<pdfv1::RenderResponse>* writer) {
+  CallLog log(stream_bytes == nullptr ? "Render" : "ParseStream.Render",
+              request->document());
+  return log.Finish(
+      RenderRecorded(context, request, stream_bytes, &log.record(), writer));
+}
+
+grpc::Status QparseServiceImpl::RenderRecorded(
+    grpc::ServerContext* context, const pdfv1::RenderRequest* request,
+    const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
+    MessageSink<pdfv1::RenderResponse>* writer) {
   // NaN fails every comparison, so it is rejected by name; the scale the
   // rasterizer takes is a float, which a tiny DPI rounds to zero.
   const double dpi = request->dpi();
@@ -1994,18 +1975,14 @@ grpc::Status QparseServiceImpl::RenderTo(
     return background;
   }
   CallSlots::Slot slot;
-  if (grpc::Status admitted = slots_.Acquire(context, &slot); !admitted.ok()) {
+  if (grpc::Status admitted = Admit(context, record, &slot); !admitted.ok()) {
     return admitted;
   }
   LoadedDocument loaded;
-  switch (ResolveRequestBytes(request->document(), stream_bytes, &cache_, &loaded)) {
-    case ResolveOutcome::kInvalidArgument:
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, loaded.detail);
-    case ResolveOutcome::kVerdict:
-      break;
-    case ResolveOutcome::kOk:
-      LoadDocument(request->document(), &loaded);
-      break;
+  if (grpc::Status opened = OpenDocument(request->document(), stream_bytes,
+                                         &cache_, record, &loaded);
+      !opened.ok()) {
+    return opened;
   }
   if (loaded.status != pdfv1::LOAD_STATUS_OK) {
     // A failed load, cache miss included, is typed in a one-message head
@@ -2020,6 +1997,8 @@ grpc::Status QparseServiceImpl::RenderTo(
 
   const PageSpan span = SelectPages(request->has_pages(), request->pages(),
                                     loaded.pages->page_count());
+  record->range_begin = span.begin;
+  record->range_end = span.end;
 
   // Every page is sized before any is rendered, so a page over the budget
   // fails the call before a raster streams or a canvas is allocated.
@@ -2055,8 +2034,10 @@ grpc::Status QparseServiceImpl::RenderTo(
     std::vector<std::string> oversized_images;
     try {
       ++decoded_pages_;
+      Stopwatch decoding(&record->decode);
       decoder = loaded.pages->Decode(i, config, render_limits_.max_pixels,
                                      annotations, &oversized_images);
+      AddEngineTimes(*decoder, record);
     } catch (const std::exception& e) {
       return RenderPageFailure(
           i, std::string("the engine could not decode it: ") + e.what());
@@ -2082,13 +2063,19 @@ grpc::Status QparseServiceImpl::RenderTo(
     }
     const PageGeometry& geometry = loaded.pages->geometry(i);
     pdfv1::RenderResponse msg;
-    const grpc::Status rendered =
-        RasterizePage(*decoder, i, geometry, render_cfg, *request, &msg);
+    grpc::Status rendered;
+    {
+      Stopwatch rastering(&record->raster);
+      rendered =
+          RasterizePage(*decoder, i, geometry, render_cfg, *request, &msg);
+    }
     const std::array<double, 2> raster_size = RasterSize(geometry, scale);
     if (raster_size[0] * raster_size[1] > kPooledCanvasPixels) {
       ReleasePooledCanvas();
     }
     if (!rendered.ok()) return rendered;
+    ++record->rasters;
+    record->pixels += uint64_t{msg.raster().width_px()} * msg.raster().height_px();
     // The raster is there and is not the whole page: said beside it.
     auto warn = [&msg, i](std::string message) {
       auto* warning = msg.add_warnings();
@@ -2151,7 +2138,8 @@ grpc::Status QparseServiceImpl::ParseStream(
   ParseStreamLimits limits;
   limits.max_document_bytes = kMaxStreamDocumentBytes;
   limits.max_parallel_requests = kStreamParallelRequests;
-  return ServeParseStream(context, stream, handlers, limits);
+  CallLog log("ParseStream");
+  return log.Finish(ServeParseStream(context, stream, handlers, limits));
 }
 
 grpc::Status QparseServiceImpl::GetServiceInfo(

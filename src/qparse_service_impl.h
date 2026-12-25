@@ -8,6 +8,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include "ai/protomolt/parse/pdf/v1/pdf_backend_service.grpc.pb.h"
+#include "call_log.h"
 #include "call_slots.h"
 #include "document_cache.h"
 #include "parse_stream_session.h"
@@ -120,6 +121,21 @@ class QparseServiceImpl final
       const ai::protomolt::parse::pdf::v1::RenderRequest* request,
       const std::shared_ptr<std::string>& stream_bytes,
       MessageSink<ai::protomolt::parse::pdf::v1::RenderResponse>* writer);
+
+  // The same, filling the call's log record on the way.
+  grpc::Status ParseRecorded(
+      grpc::ServerContext* context,
+      const ai::protomolt::parse::pdf::v1::ParseRequest* request,
+      const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
+      MessageSink<ai::protomolt::parse::pdf::v1::ParseResponse>* writer);
+  grpc::Status RenderRecorded(
+      grpc::ServerContext* context,
+      const ai::protomolt::parse::pdf::v1::RenderRequest* request,
+      const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
+      MessageSink<ai::protomolt::parse::pdf::v1::RenderResponse>* writer);
+  // Waits for a call slot and records how long that took.
+  grpc::Status Admit(grpc::ServerContext* context, CallRecord* record,
+                     CallSlots::Slot* slot);
 
   DocumentCache cache_;
   const RenderLimits render_limits_;
