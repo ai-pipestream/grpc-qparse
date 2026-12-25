@@ -23,10 +23,18 @@ struct CallLimits {
   // before it fails RESOURCE_EXHAUSTED. A call never waits longer than its
   // client does; 0 leaves only the client's deadline.
   std::chrono::seconds queue_timeout{300};
+  // GRPC_QPARSE_MAX_CONCURRENT_PROBES: how many Probe calls open a document
+  // at once, on slots of their own, so that neither kind keeps the other
+  // waiting. 0, the default, is four for each of max_concurrent.
+  unsigned max_probes = 0;
 };
 
+// The bounds on Probe alone: its own number of slots, the same wait.
+CallLimits ProbeLimits(const CallLimits& limits);
+
 // Reads the call bounds from the environment. An unset, unparseable or
-// zero GRPC_QPARSE_MAX_CONCURRENT_CALLS keeps the default; an unset or
+// zero GRPC_QPARSE_MAX_CONCURRENT_CALLS or GRPC_QPARSE_MAX_CONCURRENT_PROBES
+// keeps the default; an unset or
 // unparseable GRPC_QPARSE_QUEUE_TIMEOUT_S, or one over a week, keeps 300.
 CallLimits CallLimitsFromEnv();
 

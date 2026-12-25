@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,8 +9,10 @@
 #include <grpcpp/grpcpp.h>
 
 #include "ai/protomolt/parse/pdf/v1/pdf_backend_service.grpc.pb.h"
+#include "call_log.h"
 #include "call_slots.h"
 #include "document_cache.h"
+#include "page_pieces.h"
 #include "parse_stream_session.h"
 
 namespace grpc_qparse {
@@ -53,7 +56,8 @@ RenderLimits RenderLimitsFromEnv();
 // PdfBackendService over the MIT qpdf-based cell parser. The engine is
 // safe to use concurrently through independent per-request decoder
 // instances, so the service is plain thread-per-request with no worker
-// pool; CallSlots bounds how many Parse and Render calls run at once. The
+// pool; CallSlots bounds how many Parse and Render calls run at once, and
+// how many Probe calls. The
 // content-addressed byte cache behind PdfDocument.sha256 lives here in the
 // one server process, shared across requests.
 class QparseServiceImpl final
@@ -67,7 +71,8 @@ class QparseServiceImpl final
                              CallLimits call_limits = CallLimitsFromEnv())
       : cache_(cache_config),
         render_limits_(render_limits),
-        slots_(call_limits) {}
+        slots_(call_limits),
+        probe_slots_(ProbeLimits(call_limits)) {}
   grpc::Status Probe(
       grpc::ServerContext* context,
       const ai::protomolt::parse::pdf::v1::ProbeRequest* request,
@@ -121,9 +126,23 @@ class QparseServiceImpl final
       const std::shared_ptr<std::string>& stream_bytes,
       MessageSink<ai::protomolt::parse::pdf::v1::RenderResponse>* writer);
 
+  // The same, filling the call's log record on the way.
+  grpc::Status ParseRecorded(
+      grpc::ServerContext* context,
+      const ai::protomolt::parse::pdf::v1::ParseRequest* request,
+      const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
+      MessageSink<ai::protomolt::parse::pdf::v1::ParseResponse>* writer);
+  grpc::Status RenderRecorded(
+      grpc::ServerContext* context,
+      const ai::protomolt::parse::pdf::v1::RenderRequest* request,
+      const std::shared_ptr<std::string>& stream_bytes, CallRecord* record,
+      MessageSink<ai::protomolt::parse::pdf::v1::RenderResponse>* writer);
+
   DocumentCache cache_;
   const RenderLimits render_limits_;
   CallSlots slots_;
+  CallSlots probe_slots_;
+  const std::size_t page_piece_bytes_ = PagePieceBytesFromEnv();
   std::atomic<uint64_t> decoded_pages_{0};
 };
 

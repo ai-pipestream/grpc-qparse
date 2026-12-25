@@ -7,6 +7,7 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
 
+#include "call_log.h"
 #include "qparse_service_impl.h"
 
 namespace {
@@ -27,6 +28,9 @@ int main() {
   grpc::EnableDefaultHealthCheckService(true);
   grpc::reflection::InitProtoReflectionServerBuilderPlugin();
 
+  if (grpc_qparse::CallLogEnabledFromEnv()) {
+    grpc_qparse::SetCallLogSink(grpc_qparse::StderrCallLog());
+  }
   grpc_qparse::QparseServiceImpl service;
   grpc::ServerBuilder builder;
   builder.SetMaxReceiveMessageSize(kMaxMessageBytes);

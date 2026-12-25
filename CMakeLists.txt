@@ -236,47 +236,36 @@ if(NOT GRPC_QPARSE_BUILD_VERSION)
   endif()
 endif()
 
-add_executable(grpc_qparse
-  src/main.cpp
+# The service without its main, once for the server and its tests.
+add_library(grpc_qparse_service STATIC
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
   src/resource_walk.cpp
   src/valid_utf8.cpp
+  src/call_log.cpp
+  src/page_pieces.cpp
   src/call_slots.cpp
   src/document_cache.cpp
   src/lzw_filter.cpp
   src/sha256.cpp)
-target_include_directories(grpc_qparse PRIVATE src)
-target_include_directories(grpc_qparse SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
-target_compile_definitions(grpc_qparse PRIVATE
+target_include_directories(grpc_qparse_service PUBLIC src)
+target_include_directories(grpc_qparse_service SYSTEM PUBLIC "${TOPLEVEL_PREFIX_PATH}/src")
+target_compile_definitions(grpc_qparse_service PUBLIC
   ROOT_PATH="${TOPLEVEL_PREFIX_PATH}" LOGURU_WITH_STREAMS=1
   GRPC_QPARSE_BUILD_VERSION="${GRPC_QPARSE_BUILD_VERSION}")
-target_link_libraries(grpc_qparse PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+target_link_libraries(grpc_qparse_service PUBLIC pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+
+add_executable(grpc_qparse src/main.cpp)
+target_link_libraries(grpc_qparse PRIVATE grpc_qparse_service)
 
 # ---------------------------------------------------------------------------
 # Tests.
 # ---------------------------------------------------------------------------
 enable_testing()
-add_executable(qparse_contract_test
-  test/contract_roundtrip_test.cpp
-  src/parse_stream_session.cpp
-  src/qparse_service_impl.cpp
-  src/font_facts.cpp
-  src/qpdf_readers.cpp
-  src/resource_walk.cpp
-  src/valid_utf8.cpp
-  src/call_slots.cpp
-  src/document_cache.cpp
-  src/lzw_filter.cpp
-  src/sha256.cpp)
-target_include_directories(qparse_contract_test PRIVATE src)
-target_include_directories(qparse_contract_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
-target_compile_definitions(qparse_contract_test PRIVATE
-  ROOT_PATH="${TOPLEVEL_PREFIX_PATH}" LOGURU_WITH_STREAMS=1
-  GRPC_QPARSE_BUILD_VERSION="${GRPC_QPARSE_BUILD_VERSION}")
-target_link_libraries(qparse_contract_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+add_executable(qparse_contract_test test/contract_roundtrip_test.cpp)
+target_link_libraries(qparse_contract_test PRIVATE grpc_qparse_service)
 add_test(NAME qparse_contract COMMAND qparse_contract_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/hello.pdf"
   "${QPARSE_RESOURCES_DIR}")
@@ -295,24 +284,29 @@ add_test(NAME qparse_engine_items COMMAND qparse_engine_items_test
 
 # What the font table says of each kind of font, and documents whose header
 # does not start at byte 0. The test writes its own PDFs.
-add_executable(qparse_font_header_test
-  test/font_header_test.cpp
-  src/parse_stream_session.cpp
-  src/qparse_service_impl.cpp
-  src/font_facts.cpp
-  src/qpdf_readers.cpp
-  src/resource_walk.cpp
-  src/valid_utf8.cpp
-  src/call_slots.cpp
-  src/document_cache.cpp
-  src/lzw_filter.cpp
-  src/sha256.cpp)
-target_include_directories(qparse_font_header_test PRIVATE src)
-target_include_directories(qparse_font_header_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
-target_compile_definitions(qparse_font_header_test PRIVATE
-  ROOT_PATH="${TOPLEVEL_PREFIX_PATH}" LOGURU_WITH_STREAMS=1
-  GRPC_QPARSE_BUILD_VERSION="${GRPC_QPARSE_BUILD_VERSION}")
-target_link_libraries(qparse_font_header_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+add_executable(qparse_font_header_test test/font_header_test.cpp)
+target_link_libraries(qparse_font_header_test PRIVATE grpc_qparse_service)
 add_test(NAME qparse_font_header COMMAND qparse_font_header_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
+
+# The line each call writes to the log.
+add_executable(qparse_call_log_test test/call_log_test.cpp)
+target_link_libraries(qparse_call_log_test PRIVATE grpc_qparse_service)
+add_test(NAME qparse_call_log COMMAND qparse_call_log_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
+
+# A page too large for one message.
+add_executable(qparse_page_pieces_test test/page_pieces_test.cpp)
+target_link_libraries(qparse_page_pieces_test PRIVATE grpc_qparse_service)
+add_test(NAME qparse_page_pieces COMMAND qparse_page_pieces_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
+
+# How many calls run at once, and what a call copies.
+add_executable(qparse_call_limits_test test/call_limits_test.cpp)
+target_link_libraries(qparse_call_limits_test PRIVATE grpc_qparse_service)
+add_test(NAME qparse_call_limits COMMAND qparse_call_limits_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
   "${QPARSE_RESOURCES_DIR}")
