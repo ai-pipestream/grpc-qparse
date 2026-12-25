@@ -30,7 +30,7 @@
 #include <parse.h>
 #include <render.h>
 
-#include "engine_tables.h"
+#include "engine_items.h"
 #include "font_facts.h"
 #include "lzw_filter.h"
 #include "pdf_header.h"
@@ -286,12 +286,6 @@ std::string PrintableAscii(const std::string& text, size_t max_bytes) {
   }
   if (text.size() > max_bytes) out += "...";
   return out;
-}
-
-// A resource name without its leading slash, so a name read from a qpdf
-// dictionary and one read from the engine's instruction list compare.
-std::string BareName(const std::string& name) {
-  return !name.empty() && name.front() == '/' ? name.substr(1) : name;
 }
 
 // The images over the pixel budget among those a page reaches, by the
@@ -1174,6 +1168,10 @@ void CollectPrograms(PageFonts& page_fonts, FontInterner* fonts,
 pdflib::decode_config ParseDecodeConfig(bool font_programs) {
   pdflib::decode_config config;
   config.page_boundary = "media_box";
+  // Only LineCells joins characters, and only for a call that asks for text;
+  // the engine's own pass would copy the page's items three times over.
+  config.do_sanitization = false;
+  config.keep_char_cells = false;
   config.extract_bitmap_pixels = false;
   config.extract_font_programs = font_programs;
   return config;
@@ -1875,7 +1873,6 @@ grpc::Status QparseServiceImpl::ParseTo(
         ++decoded_pages_;
         std::shared_ptr<pdflib::pdf_decoder<pdflib::PAGE>> decoder =
             loaded.pages->Decode(i, config);
-        nlohmann::json pj = decoder->get(config);
         const std::array<double, 4> media =
             decoder->get_page_dimension().get_media_bbox();
         const std::array<double, 4>& crop =
@@ -1889,48 +1886,21 @@ grpc::Status QparseServiceImpl::ParseTo(
           decoder->get_instructions().iterate_over_instructions(page_fonts);
         }
 
-        // The engine writes all three for every decoded page, empty when
-        // the page has none; one that is missing, or not in the shape this
-        // build reads, fails the page (engine_tables.h). A row that does
-        // not fit is left out and counted.
-        const auto& sanitized = pj.contains("sanitized") ? pj["sanitized"] : pj;
-        auto entry = [&sanitized](const char* key) -> const nlohmann::json& {
-          auto it = sanitized.find(key);
-          if (it == sanitized.end()) {
-            throw EngineShapeError(
-                std::string("the engine's page output has no \"") + key +
-                "\" entry");
-          }
-          return *it;
-        };
-        auto said_skipped = [trailer, i](const TableRead& read,
-                                         pdfv1::PdfFamily family,
-                                         const char* what) {
-          if (read.skipped == 0) return;
-          AddPageWarning(trailer, i,
-                         std::to_string(read.skipped) + " " + what +
-                             " in the engine's output are not in the shape "
-                             "this build reads and are left out",
-                         family);
-        };
         if (WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS)) {
-          const TableRead read = FillTextCells(
-              entry("cells"), offset,
+          auto cells = LineCells(*decoder);
+          page_cells = FillTextCells(
+              cells, offset,
               [&](const std::string& key, const std::string& name) {
                 return fonts.Intern(page_fonts.FactsOf(key, name),
                                     page_fonts.ProgramOf(key, name), &new_fonts);
               },
               chunk);
-          page_cells = read.items;
-          said_skipped(read, pdfv1::PDF_FAMILY_TEXT_CELLS, "text cell row(s)");
         }
         if (WantFamily(*request, pdfv1::PDF_FAMILY_VECTOR_SHAPES)) {
-          said_skipped(FillShapes(entry("shapes"), offset, chunk),
-                       pdfv1::PDF_FAMILY_VECTOR_SHAPES, "shape(s)");
+          FillShapes(decoder->get_page_shapes(), offset, chunk);
         }
         if (WantFamily(*request, pdfv1::PDF_FAMILY_PLACED_IMAGES)) {
-          said_skipped(FillImages(entry("images"), offset, chunk),
-                       pdfv1::PDF_FAMILY_PLACED_IMAGES, "image row(s)");
+          FillImages(decoder->get_page_images(), offset, chunk);
         }
         // The font table lists every font the page draws with, cells
         // requested or not; programs go only to a call that asked for them.
