@@ -33,6 +33,7 @@
 #include "engine_items.h"
 #include "font_facts.h"
 #include "lzw_filter.h"
+#include "page_pieces.h"
 #include "pdf_header.h"
 #include "qpdf_readers.h"
 #include "render_background.h"
@@ -1482,18 +1483,7 @@ using WarningList = google::protobuf::RepeatedPtrField<pdfv1::ParseWarning>;
 
 void AddQpdfWarnings(const std::vector<QPDFExc>& said,
                      std::optional<int> page_index, WarningList* warnings,
-                     std::optional<pdfv1::PdfFamily> family = std::nullopt);
-
-// The Parse form: into the trailer.
-void AddQpdfWarnings(const std::vector<QPDFExc>& said,
-                     std::optional<int> page_index,
-                     pdfv1::ParseTrailer* trailer) {
-  AddQpdfWarnings(said, page_index, trailer->mutable_warnings());
-}
-
-void AddQpdfWarnings(const std::vector<QPDFExc>& said,
-                     std::optional<int> page_index, WarningList* warnings,
-                     std::optional<pdfv1::PdfFamily> family) {
+                     std::optional<pdfv1::PdfFamily> family = std::nullopt) {
   auto add = [&](std::string message) {
     auto* warning = warnings->Add();
     if (page_index.has_value()) {
@@ -1520,15 +1510,20 @@ void AddQpdfWarnings(const std::vector<QPDFExc>& said,
   }
 }
 
-// Writes a message once its strings are valid UTF-8 (valid_utf8.h); every
-// message of a Parse or Render answer leaves through here.
+// Writes a message whose strings are valid UTF-8, on the call's clock.
+template <typename Message>
+bool Write(MessageSink<Message>* writer, Message* message) {
+  std::chrono::nanoseconds elsewhere{0};
+  CallRecord* record = CallLog::Current();
+  Stopwatch writing(record != nullptr ? &record->write : &elsewhere);
+  return writer->Write(*message);
+}
+
+// Writes a message once its strings are valid UTF-8 (valid_utf8.h).
 template <typename Message>
 bool Send(MessageSink<Message>* writer, Message* message) {
   MakeStringsValidUtf8(message);
-  CallRecord* record = CallLog::Current();
-  std::chrono::nanoseconds elsewhere{0};
-  Stopwatch writing(record != nullptr ? &record->write : &elsewhere);
-  return writer->Write(*message);
+  return Write(writer, message);
 }
 
 }  // namespace
@@ -1662,7 +1657,8 @@ grpc::Status QparseServiceImpl::ParseRecorded(
   // What qpdf repaired to open the document: a rebuilt cross-reference
   // table, an object it could not read. The document parsed, and the
   // caller is told it was not whole.
-  AddQpdfWarnings(loaded.pages->load_warnings(), std::nullopt, trailer);
+  AddQpdfWarnings(loaded.pages->load_warnings(), std::nullopt,
+                  trailer->mutable_warnings());
   if (const std::optional<long long> declared =
           loaded.pages->MismatchedPageCount()) {
     auto* warning = trailer->add_warnings();
@@ -1746,7 +1742,8 @@ grpc::Status QparseServiceImpl::ParseRecorded(
                            PrintableAscii(e.what(), 256));
     }
     // What qpdf said while the outline's objects were read.
-    AddQpdfWarnings(loaded.pages->TakeWarnings(), std::nullopt, trailer);
+    AddQpdfWarnings(loaded.pages->TakeWarnings(), std::nullopt,
+                    trailer->mutable_warnings());
   }
 
   const PageSpan span =
@@ -1890,7 +1887,8 @@ grpc::Status QparseServiceImpl::ParseRecorded(
     }
     // What qpdf said while the page was read: a stream it could not decode,
     // an object it had to repair.
-    AddQpdfWarnings(loaded.pages->TakePageWarnings(i), i, trailer);
+    AddQpdfWarnings(loaded.pages->TakePageWarnings(i), i,
+                    trailer->mutable_warnings());
 
     counts[pdfv1::PDF_FAMILY_TEXT_CELLS] += page_cells;
     counts[pdfv1::PDF_FAMILY_PLACED_IMAGES] += chunk->images_size();
@@ -1916,7 +1914,9 @@ grpc::Status QparseServiceImpl::ParseRecorded(
         chunk->form_fields_size() == 0) {
       continue;
     }
-    client_ok = Send(writer, &page_msg);
+    MakeStringsValidUtf8(&page_msg);  // Before its size is taken.
+    client_ok = SendPage(&page_msg, page_piece_bytes_,
+                         [&](auto* piece) { return Write(writer, piece); });
     for (auto& program : embedded) {
       if (!client_ok) break;
       pdfv1::ParseResponse font_msg;

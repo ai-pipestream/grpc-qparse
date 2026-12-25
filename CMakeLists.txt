@@ -245,6 +245,7 @@ add_library(grpc_qparse_service STATIC
   src/resource_walk.cpp
   src/valid_utf8.cpp
   src/call_log.cpp
+  src/page_pieces.cpp
   src/call_slots.cpp
   src/document_cache.cpp
   src/lzw_filter.cpp
@@ -293,6 +294,13 @@ add_test(NAME qparse_font_header COMMAND qparse_font_header_test
 add_executable(qparse_call_log_test test/call_log_test.cpp)
 target_link_libraries(qparse_call_log_test PRIVATE grpc_qparse_service)
 add_test(NAME qparse_call_log COMMAND qparse_call_log_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
+
+# A page too large for one message.
+add_executable(qparse_page_pieces_test test/page_pieces_test.cpp)
+target_link_libraries(qparse_page_pieces_test PRIVATE grpc_qparse_service)
+add_test(NAME qparse_page_pieces COMMAND qparse_page_pieces_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
   "${QPARSE_RESOURCES_DIR}")
 

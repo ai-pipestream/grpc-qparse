@@ -216,9 +216,15 @@ it has a typed per-page warning in its trailer, so it leaves the page's
 chunk out, names the page there and finishes OK. The budget comes from
 the environment:
 
+A page of a `Parse` whose items are over 4 MiB, the largest message a gRPC
+client takes unless told otherwise, comes in several `PageChunk` messages
+with the same `page_index`: text cells first, then shapes, images, links and
+form fields. A client adds them up. Any other page is one message.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `GRPC_QPARSE_RENDER_MAX_PIXELS` | 134217728 (2^27) | Pixels one page's raster may have; also the ceiling, since a 2^27-pixel RGBA raster is the most one 520 MiB message carries. Also the most pixels an image XObject (or its soft mask) may declare. |
+| `GRPC_QPARSE_PAGE_MESSAGE_BYTES` | 4194304 (4 MiB) | Bytes of one `Parse` message with page items, at least 65536; only a single item larger than this makes a larger message. |
 | `GRPC_QPARSE_MAX_DECODED_STREAM_BYTES` | 536870912 (512 MiB) | Bytes one Flate, RunLength or LZW stream may decode to, on every RPC, and the memory jpeglib may use for a DCT stream qpdf decodes; qpdf holds it process-wide. |
 
 Image samples are bounded before they are decoded. An image XObject a

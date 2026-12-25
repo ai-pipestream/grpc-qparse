@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 #include "call_log.h"
 #include "call_slots.h"
 #include "document_cache.h"
+#include "page_pieces.h"
 #include "parse_stream_session.h"
 
 namespace grpc_qparse {
@@ -140,6 +142,7 @@ class QparseServiceImpl final
   const RenderLimits render_limits_;
   CallSlots slots_;
   CallSlots probe_slots_;
+  const std::size_t page_piece_bytes_ = PagePieceBytesFromEnv();
   std::atomic<uint64_t> decoded_pages_{0};
 };
 
