@@ -4,6 +4,7 @@
 // the expected values stand beside the dictionaries they come from.
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,7 @@ struct ParseResult {
   pdfv1::LoadStatus load_status = pdfv1::LOAD_STATUS_UNSPECIFIED;
   std::vector<pdfv1::FontRef> fonts;
   std::vector<uint32_t> cell_fonts;  // Each cell's font_id, in order.
+  std::vector<double> cell_sizes;    // Each cell's font_size, 0 when unset.
   uint64_t font_count = 0;
   std::string pages;  // The page inventory and every page chunk, serialized.
   int cells = 0;
@@ -105,6 +107,7 @@ ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
       result.cells += message.page().text_cells_size();
       for (const auto& cell : message.page().text_cells()) {
         result.cell_fonts.push_back(cell.font_id());
+        result.cell_sizes.push_back(cell.font_size());
       }
     } else if (message.has_fonts()) {
       for (const auto& font : message.fonts().fonts()) {
@@ -548,6 +551,50 @@ void CheckHeaderOffsets(pdfv1::PdfBackendService::Stub* stub,
   }
 }
 
+// A cell says at what size its text is drawn, however the document sets it:
+// with Tf, the text matrix or the matrix around it.
+void CheckFontSizes(pdfv1::PdfBackendService::Stub* stub) {
+  struct Case {
+    std::string name;
+    std::string content;
+    std::vector<double> sizes;
+  };
+  const std::vector<Case> cases = {
+      {"Tf", "BT /F1 18 Tf 72 700 Td (AB) Tj ET", {18}},
+      {"a fraction", "BT /F1 9.96 Tf 72 700 Td (AB) Tj ET", {9.96}},
+      {"text matrix", "BT /F1 1 Tf 12 0 0 12 72 700 Tm (AB) Tj ET", {12}},
+      {"matrix around the text",
+       "q 2 0 0 2 0 0 cm BT /F1 9 Tf 36 350 Td (AB) Tj ET Q", {18}},
+      {"turned text", "BT /F1 1 Tf 0 14 -14 0 72 300 Tm (AB) Tj ET", {14}},
+      {"narrowed text", "BT 50 Tz /F1 16 Tf 72 700 Td (AB) Tj ET", {16}},
+      {"a heading and its text",
+       "BT /F1 24 Tf 72 700 Td (AB) Tj ET BT /F1 10 Tf 72 660 Td (AB) Tj ET",
+       {24, 10}},
+      {"one line in two pieces",
+       "BT /F1 11 Tf 72 700 Td (AB) Tj (AB) Tj ET", {11}},
+      {"no text", "0 0 10 10 re f", {}},
+  };
+  for (const Case& c : cases) {
+    const ParseResult parsed = Parse(
+        stub,
+        Pdf({"<< /Type /Catalog /Pages 2 0 R >>",
+             "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+             "<< /Type /Page /Parent 2 0 R /Contents 4 0 R "
+             "/Resources << /Font << /F1 5 0 R >> >> >>",
+             Stream(c.content),
+             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}),
+        {pdfv1::PDF_FAMILY_TEXT_CELLS});
+    std::string got;
+    for (double size : parsed.cell_sizes) got += " " + std::to_string(size);
+    bool same = parsed.cell_sizes.size() == c.sizes.size();
+    for (std::size_t i = 0; same && i < c.sizes.size(); ++i) {
+      same = std::fabs(parsed.cell_sizes[i] - c.sizes[i]) < 0.01;
+    }
+    Check(parsed.status.ok() && same,
+          "font size, " + c.name + ": got" + (got.empty() ? " none" : got));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -580,6 +627,7 @@ int main(int argc, char** argv) {
   CheckResourceWalk(stub.get());
   CheckHiddenImage(stub.get());
   CheckHeaderOffsets(stub.get(), hello);
+  CheckFontSizes(stub.get());
 
   server->Shutdown();
   if (failures == 0) std::printf("font and header test passed\n");

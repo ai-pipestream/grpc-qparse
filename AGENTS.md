@@ -70,13 +70,11 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   messages (`src/qpdf_readers.*`), never from the engine's JSON. What the
   contract cannot carry is counted in a warning, not dropped. The outline
   is walked by hand: qpdf's outline helper cuts at level 50 silently.
-- The engine's cells, shapes and images tables are the only JSON still
-  read (`src/engine_tables.*`). A missing table or column throws
-  `EngineShapeError` and fails the page; a row that does not fit is
-  counted. Do not go back to reading a missing value as 0 or an empty
-  page. After an engine bump, run `qparse_engine_tables_test` and the
-  contract test: the "sound document has no warning" check goes red when
-  the shape moves.
+- The engine's cells, shapes and images are read from its own types
+  (`src/engine_items.h`). Do not go back to its JSON (`decoder->get`): it
+  writes every character of the page, and a field missing from it is only
+  seen at run time. After an engine bump, run `qparse_engine_items_test`
+  and the contract test.
 - Every message leaves through `Send`, which makes its strings valid
   UTF-8 (`src/valid_utf8.*`; the file is not called `utf8.h` because the
   engine includes utfcpp's header of that name). Do not call

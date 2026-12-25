@@ -240,7 +240,6 @@ add_executable(grpc_qparse
   src/main.cpp
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
-  src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
   src/resource_walk.cpp
@@ -264,7 +263,6 @@ add_executable(qparse_contract_test
   test/contract_roundtrip_test.cpp
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
-  src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
   src/resource_walk.cpp
@@ -283,15 +281,17 @@ add_test(NAME qparse_contract COMMAND qparse_contract_test
   "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/hello.pdf"
   "${QPARSE_RESOURCES_DIR}")
 
-# The engine's JSON tables, fed in by hand: shapes the pinned engine never
-# writes, which the contract test cannot reach through the service.
-add_executable(qparse_engine_tables_test
-  test/engine_tables_test.cpp
-  src/engine_tables.cpp)
-target_include_directories(qparse_engine_tables_test PRIVATE src)
-target_include_directories(qparse_engine_tables_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
-target_link_libraries(qparse_engine_tables_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
-add_test(NAME qparse_engine_tables COMMAND qparse_engine_tables_test)
+# The readers of the engine's items, against the engine's own output for the
+# fixtures.
+add_executable(qparse_engine_items_test test/engine_items_test.cpp)
+target_include_directories(qparse_engine_items_test PRIVATE src)
+target_include_directories(qparse_engine_items_test SYSTEM PRIVATE "${TOPLEVEL_PREFIX_PATH}/src")
+target_compile_definitions(qparse_engine_items_test PRIVATE
+  ROOT_PATH="${TOPLEVEL_PREFIX_PATH}" LOGURU_WITH_STREAMS=1)
+target_link_libraries(qparse_engine_items_test PRIVATE pdf_backend_proto ${ENGINE_DEPENDENCIES} grpc_qparse_flags)
+add_test(NAME qparse_engine_items COMMAND qparse_engine_items_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures"
+  "${QPARSE_RESOURCES_DIR}")
 
 # What the font table says of each kind of font, and documents whose header
 # does not start at byte 0. The test writes its own PDFs.
@@ -299,7 +299,6 @@ add_executable(qparse_font_header_test
   test/font_header_test.cpp
   src/parse_stream_session.cpp
   src/qparse_service_impl.cpp
-  src/engine_tables.cpp
   src/font_facts.cpp
   src/qpdf_readers.cpp
   src/resource_walk.cpp
