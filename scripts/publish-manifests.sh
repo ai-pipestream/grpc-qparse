@@ -26,7 +26,12 @@
 # then inspects the published index and fails unless it lists exactly the
 # requested platforms and carries one attestation manifest per platform. The
 # docker binary comes from PATH, so a test can stand in a fake one.
+#
+# LATEST=false in the environment leaves the latest tag alone, because newer
+# code on main has a run of its own that names it.
 set -euo pipefail
+
+latest=${LATEST:-true}
 
 usage() {
   sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | head -n -1 >&2
@@ -69,7 +74,7 @@ if [[ ${#digests[@]} -ne ${#expected_platforms[@]} ]]; then
 fi
 
 tags_for_run() {
-  echo "latest"
+  [[ "$latest" == true ]] && echo "latest"
   [[ -n "$version" ]] && echo "$version"
   return 0
 }
@@ -115,6 +120,11 @@ verify_tag() {
   fi
   echo "== publish: $ref ok, platforms [$(tr '\n' ' ' <<<"$actual")], $attestations attestation manifest(s)"
 }
+
+if [[ -z "$(tags_for_run)" ]]; then
+  echo "== publish: newer code on main names latest, and there is no version to name"
+  exit 0
+fi
 
 for repo in "${repos[@]}"; do
   create_manifest_list "$repo"
