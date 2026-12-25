@@ -44,6 +44,7 @@ given does not open it, `LOAD_STATUS_UNSUPPORTED_ENCRYPTION` for a
 security handler, `/V` or `/R` qpdf does not implement,
 `LOAD_STATUS_CORRUPT` for damage qpdf cannot recover from, and
 `LOAD_STATUS_ENGINE_ERROR` for anything else.
+Each call opens the document once, with qpdf; the engine gets its pages.
 A `%PDF-` header may start anywhere in the first 1024 bytes, as qpdf allows;
 without one there the verdict is `LOAD_STATUS_NOT_PDF`.
 
@@ -277,16 +278,18 @@ links with a URI action only, a missing `/Rect` number read as 0.
   below level 65 are left out and counted; an item reached twice (a
   `/First` or `/Next` loop) is listed once.
 
-## The engine's page tables
+## The engine's page items
 
-Text cells, shapes and images are the one place the engine's JSON is
-still read, since the engine has no typed surface for them
-(`src/engine_tables.cpp`). The engine is pinned to a commit, so the shape
-read is the shape that commit writes, and anything else is never taken
-for an empty page: a table that is missing, or lacks a column a reader
-needs, fails the page with a warning that names it, and a row that does
-not fit is left out and counted in a warning on the page.
-`qparse_engine_tables_test` feeds both kinds in by hand.
+Text cells, shapes and images are read from the engine's own types
+(`src/engine_items.h`), not from the JSON it can write, which would first
+build a table of every character on the page. An engine bump that renames
+one of the fields does not compile. `qparse_engine_items_test` checks the
+readers against that JSON for every fixture.
+
+A cell's `font_size` is the size its text is drawn at: `Tf` times the text
+matrix and every transformation around it, so a document that sets `1 Tf`
+and scales with the matrix gives its real sizes. A cell has the font and
+size of its first character.
 
 `include_image_data` is not served: the engine's public surface gives an
 image's placement and declared size and no samples. `Probe` says so in
@@ -318,4 +321,6 @@ keys as UTF-8 whatever their encoding in the file, both dates and
 version from the header or a later catalog `/Version`, `linearized`,
 `tagged` from the catalog's `/MarkInfo /Marked`, and the XMP packet. An
 info value that is not text, a name, a number or a boolean is not carried
-and gets a `PDF_FAMILY_DOC_METADATA` warning naming its key.
+and gets a `PDF_FAMILY_DOC_METADATA` warning naming its key. The XMP packet
+is the document's own bytes with only the stream's filters undone; one that
+does not decode is left out with a warning.

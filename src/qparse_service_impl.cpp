@@ -30,7 +30,7 @@
 #include <parse.h>
 #include <render.h>
 
-#include "engine_tables.h"
+#include "engine_items.h"
 #include "font_facts.h"
 #include "lzw_filter.h"
 #include "pdf_header.h"
@@ -288,12 +288,6 @@ std::string PrintableAscii(const std::string& text, size_t max_bytes) {
   return out;
 }
 
-// A resource name without its leading slash, so a name read from a qpdf
-// dictionary and one read from the engine's instruction list compare.
-std::string BareName(const std::string& name) {
-  return !name.empty() && name.front() == '/' ? name.substr(1) : name;
-}
-
 // The images over the pixel budget among those a page reaches, by the
 // objects that stand in for them. The engine defilters a page's every
 // image whole, so a few kilobytes of deflated zeros declaring 12000 x 12000
@@ -448,8 +442,7 @@ bool PdfVersionLess(const std::string& a, const std::string& b) {
 // omit_annotations; Parse always keeps them.
 enum class AnnotationAppearances { kDraw, kOmit };
 
-// The document's pages for Parse and Render, on a qpdf handle of the
-// call's own beside the engine's document decoder. The inventory comes
+// The document, on a qpdf handle of the call's own. The inventory comes
 // from the page dictionaries without decoding any content; a page's
 // content is decoded only when the call reaches it.
 class DocumentPages {
@@ -620,6 +613,8 @@ class DocumentPages {
     return grpc_qparse::ReadFormFields(pages_.at(i), targets_.crop_origin.at(i),
                                        chunk);
   }
+
+  std::optional<std::string> Xmp() { return ReadXmp(qpdf_); }
 
   // Document metadata from the trailer's info dictionary, the header and
   // the catalog. Text values come as UTF-8 whatever their encoding in the
@@ -848,11 +843,9 @@ class DocumentPages {
 };
 
 struct LoadedDocument {
-  pdflib::pdf_timings timings;
-  std::unique_ptr<pdflib::pdf_decoder<pdflib::DOCUMENT>> doc;
-  // The resolved document bytes; kept alive for the engine's decode.
+  // The resolved document bytes.
   std::shared_ptr<std::string> buffer;
-  // Per-page access for Parse and Render. It reads buffer in place, so it
+  // The document, open. It reads buffer in place, so it
   // is declared after it and destroyed first.
   std::unique_ptr<DocumentPages> pages;
   pdfv1::LoadStatus status = pdfv1::LOAD_STATUS_UNSPECIFIED;
@@ -924,9 +917,11 @@ ResolveOutcome ResolveRequestBytes(const pdfv1::PdfDocument& request,
   return ResolveDocumentBytes(request, cache, out);
 }
 
-// Opens the resolved bytes in the engine and in the per-page handle Parse
-// and Render work through. Probe opens both too, so its verdict is the one
-// Parse and Render would give.
+// Opens the resolved bytes, once per call. The engine's own document decoder
+// is not used: it would read the file a second time, write the form, the
+// outline and the metadata as JSON, and give only a plain false for a file
+// that does not open. qpdf's error code tells a password or a damaged file
+// apart from an engine failure.
 void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
   const std::string& data = *out->buffer;
   if (!HasPdfHeader(data)) {
@@ -934,38 +929,11 @@ void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
     out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
-  out->doc =
-      std::make_unique<pdflib::pdf_decoder<pdflib::DOCUMENT>>(out->timings);
   std::optional<std::string> password;
   if (request.has_password()) password = request.password();
-  bool ok = false;
-  try {
-    ok = out->doc->process_document_from_bytesio(out->buffer, password,
-                                                 "grpc-qparse request");
-  } catch (const std::exception& e) {
-    out->detail = e.what();
-  }
-  // The engine reports an open failure as a plain false, so the call's own
-  // qpdf handle, which Parse and Render need anyway, opens the bytes too:
-  // its error code tells a password or damaged file apart from an engine
-  // failure, and it keeps what qpdf had to repair.
   auto pages = std::make_unique<DocumentPages>();
-  std::string pages_detail;
-  const pdfv1::LoadStatus pages_status =
-      pages->Open(data, password, &pages_detail);
-  if (ok && pages_status == pdfv1::LOAD_STATUS_OK) {
-    out->pages = std::move(pages);
-    out->status = pdfv1::LOAD_STATUS_OK;
-    return;
-  }
-  out->doc.reset();
-  if (pages_status != pdfv1::LOAD_STATUS_OK) {
-    out->status = pages_status;
-    out->detail = pages_detail;
-    return;
-  }
-  out->status = pdfv1::LOAD_STATUS_ENGINE_ERROR;
-  if (out->detail.empty()) out->detail = "engine could not open the document";
+  out->status = pages->Open(data, password, &out->detail);
+  if (out->status == pdfv1::LOAD_STATUS_OK) out->pages = std::move(pages);
 }
 
 void FillCapabilities(const LoadedDocument& loaded,
@@ -978,7 +946,7 @@ void FillCapabilities(const LoadedDocument& loaded,
     return;
   }
   caps->set_page_count(
-      static_cast<uint32_t>(loaded.doc->get_number_of_pages()));
+      static_cast<uint32_t>(loaded.pages->page_count()));
   const bool has_outline = loaded.pages->HasOutline();
   for (int f = pdfv1::PdfFamily_MIN + 1; f <= pdfv1::PdfFamily_MAX; ++f) {
     if (!pdfv1::PdfFamily_IsValid(f)) continue;
@@ -1174,6 +1142,10 @@ void CollectPrograms(PageFonts& page_fonts, FontInterner* fonts,
 pdflib::decode_config ParseDecodeConfig(bool font_programs) {
   pdflib::decode_config config;
   config.page_boundary = "media_box";
+  // Only LineCells joins characters, and only for a call that asks for text;
+  // the engine's own pass would copy the page's items three times over.
+  config.do_sanitization = false;
+  config.keep_char_cells = false;
   config.extract_bitmap_pixels = false;
   config.extract_font_programs = font_programs;
   return config;
@@ -1760,9 +1732,16 @@ grpc::Status QparseServiceImpl::ParseTo(
                            " is not carried: its value is not text, a name, "
                            "a number or a boolean");
     }
-    nlohmann::json xmp = loaded.doc->get_meta_xml();
-    if (xmp.is_string() && !xmp.get<std::string>().empty()) {
-      meta->set_xmp_xml(xmp.get<std::string>());
+    try {
+      std::optional<std::string> xmp = loaded.pages->Xmp();
+      if (xmp.has_value() && !xmp->empty()) {
+        meta->set_xmp_xml(*std::move(xmp));
+      }
+    } catch (const std::exception& e) {
+      auto* warning = trailer->add_warnings();
+      warning->set_family(pdfv1::PDF_FAMILY_DOC_METADATA);
+      warning->set_message("the XMP packet could not be read and is left out: " +
+                           PrintableAscii(e.what(), 256));
     }
     ++counts[pdfv1::PDF_FAMILY_DOC_METADATA];
     client_ok = Send(writer, &msg);
@@ -1875,7 +1854,6 @@ grpc::Status QparseServiceImpl::ParseTo(
         ++decoded_pages_;
         std::shared_ptr<pdflib::pdf_decoder<pdflib::PAGE>> decoder =
             loaded.pages->Decode(i, config);
-        nlohmann::json pj = decoder->get(config);
         const std::array<double, 4> media =
             decoder->get_page_dimension().get_media_bbox();
         const std::array<double, 4>& crop =
@@ -1889,48 +1867,21 @@ grpc::Status QparseServiceImpl::ParseTo(
           decoder->get_instructions().iterate_over_instructions(page_fonts);
         }
 
-        // The engine writes all three for every decoded page, empty when
-        // the page has none; one that is missing, or not in the shape this
-        // build reads, fails the page (engine_tables.h). A row that does
-        // not fit is left out and counted.
-        const auto& sanitized = pj.contains("sanitized") ? pj["sanitized"] : pj;
-        auto entry = [&sanitized](const char* key) -> const nlohmann::json& {
-          auto it = sanitized.find(key);
-          if (it == sanitized.end()) {
-            throw EngineShapeError(
-                std::string("the engine's page output has no \"") + key +
-                "\" entry");
-          }
-          return *it;
-        };
-        auto said_skipped = [trailer, i](const TableRead& read,
-                                         pdfv1::PdfFamily family,
-                                         const char* what) {
-          if (read.skipped == 0) return;
-          AddPageWarning(trailer, i,
-                         std::to_string(read.skipped) + " " + what +
-                             " in the engine's output are not in the shape "
-                             "this build reads and are left out",
-                         family);
-        };
         if (WantFamily(*request, pdfv1::PDF_FAMILY_TEXT_CELLS)) {
-          const TableRead read = FillTextCells(
-              entry("cells"), offset,
+          auto cells = LineCells(*decoder);
+          page_cells = FillTextCells(
+              cells, offset,
               [&](const std::string& key, const std::string& name) {
                 return fonts.Intern(page_fonts.FactsOf(key, name),
                                     page_fonts.ProgramOf(key, name), &new_fonts);
               },
               chunk);
-          page_cells = read.items;
-          said_skipped(read, pdfv1::PDF_FAMILY_TEXT_CELLS, "text cell row(s)");
         }
         if (WantFamily(*request, pdfv1::PDF_FAMILY_VECTOR_SHAPES)) {
-          said_skipped(FillShapes(entry("shapes"), offset, chunk),
-                       pdfv1::PDF_FAMILY_VECTOR_SHAPES, "shape(s)");
+          FillShapes(decoder->get_page_shapes(), offset, chunk);
         }
         if (WantFamily(*request, pdfv1::PDF_FAMILY_PLACED_IMAGES)) {
-          said_skipped(FillImages(entry("images"), offset, chunk),
-                       pdfv1::PDF_FAMILY_PLACED_IMAGES, "image row(s)");
+          FillImages(decoder->get_page_images(), offset, chunk);
         }
         // The font table lists every font the page draws with, cells
         // requested or not; programs go only to a call that asked for them.
