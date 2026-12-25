@@ -41,9 +41,11 @@ struct PageSpaceOffset {
 using CellFont = std::function<uint32_t(const std::string& font_key,
                                         const std::string& font_name)>;
 
-// Coordinates and sizes go out in thousandths of a point.
+// Coordinates and sizes go out in thousandths of a point. A number that a
+// thousandfold takes out of the range of a double has none to round.
 inline double Thousandths(double value) {
-  return std::round(1000.0 * value) / 1000.0;
+  const double scaled = 1000.0 * value;
+  return std::isfinite(scaled) ? std::round(scaled) / 1000.0 : value;
 }
 
 // A name without its leading slash, so a name read from a qpdf dictionary and

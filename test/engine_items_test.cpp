@@ -282,6 +282,29 @@ void CheckBuiltByHand() {
             "by hand: an infinite or zero size is not carried");
     }
   }
+  // A finite number near the end of the range of a double stays finite.
+  {
+    pdflib::page_item<pdflib::PAGE_CELLS> cells;
+    pdflib::page_item<pdflib::PAGE_CELL> cell;
+    cell.x0 = cell.y0 = cell.r_x0 = cell.r_y0 = -1e306;
+    cell.x1 = cell.y1 = cell.r_x1 = cell.r_y1 = 1e306;
+    cell.r_x2 = cell.r_y2 = cell.r_x3 = cell.r_y3 = 0.0;
+    cell.space_width = 1e306;
+    cell.widget = false;
+    cell.text = "huge";
+    cell.rendering_mode = 0;
+    cell.left_to_right = true;
+    cell.nominal_text_height = 1e306;
+    cells.push_back(cell);
+    pdfv1::PageChunk chunk;
+    grpc_qparse::FillTextCells(cells, kOffset, NoFont, &chunk);
+    const auto& huge = chunk.text_cells(0);
+    Check(huge.font_size() == 1e306 && huge.space_width() == 1e306,
+          "by hand: a huge size stays finite");
+    Check(huge.bbox().x0() == -1e306 && huge.bbox().y1() == 1e306 &&
+              huge.quad().x1() == 1e306,
+          "by hand: a huge coordinate stays finite");
+  }
   // A shape without a point carries nothing; one whose coordinates do not
   // pair up fails the page.
   {
