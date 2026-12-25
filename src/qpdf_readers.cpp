@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
 
+#include <qpdf/Buffer.hh>
 #include <qpdf/QPDFFormFieldObjectHelper.hh>
 #include <qpdf/QPDFNameTreeObjectHelper.hh>
+
+#include "font_facts.h"
 
 namespace grpc_qparse {
 
@@ -352,6 +356,14 @@ FieldsRead ReadFormFields(QPDFObjectHandle page,
     }
   }
   return read;
+}
+
+std::optional<std::string> ReadXmp(QPDF& qpdf) {
+  QPDFObjectHandle metadata = DictionaryKey(qpdf.getRoot(), "/Metadata");
+  if (!metadata.isStream()) return std::nullopt;
+  const std::shared_ptr<Buffer> packet = metadata.getStreamData(qpdf_dl_all);
+  return std::string(reinterpret_cast<const char*>(packet->getBuffer()),
+                     packet->getSize());
 }
 
 }  // namespace grpc_qparse

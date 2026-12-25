@@ -442,8 +442,7 @@ bool PdfVersionLess(const std::string& a, const std::string& b) {
 // omit_annotations; Parse always keeps them.
 enum class AnnotationAppearances { kDraw, kOmit };
 
-// The document's pages for Parse and Render, on a qpdf handle of the
-// call's own beside the engine's document decoder. The inventory comes
+// The document, on a qpdf handle of the call's own. The inventory comes
 // from the page dictionaries without decoding any content; a page's
 // content is decoded only when the call reaches it.
 class DocumentPages {
@@ -614,6 +613,8 @@ class DocumentPages {
     return grpc_qparse::ReadFormFields(pages_.at(i), targets_.crop_origin.at(i),
                                        chunk);
   }
+
+  std::optional<std::string> Xmp() { return ReadXmp(qpdf_); }
 
   // Document metadata from the trailer's info dictionary, the header and
   // the catalog. Text values come as UTF-8 whatever their encoding in the
@@ -842,11 +843,9 @@ class DocumentPages {
 };
 
 struct LoadedDocument {
-  pdflib::pdf_timings timings;
-  std::unique_ptr<pdflib::pdf_decoder<pdflib::DOCUMENT>> doc;
-  // The resolved document bytes; kept alive for the engine's decode.
+  // The resolved document bytes.
   std::shared_ptr<std::string> buffer;
-  // Per-page access for Parse and Render. It reads buffer in place, so it
+  // The document, open. It reads buffer in place, so it
   // is declared after it and destroyed first.
   std::unique_ptr<DocumentPages> pages;
   pdfv1::LoadStatus status = pdfv1::LOAD_STATUS_UNSPECIFIED;
@@ -918,9 +917,11 @@ ResolveOutcome ResolveRequestBytes(const pdfv1::PdfDocument& request,
   return ResolveDocumentBytes(request, cache, out);
 }
 
-// Opens the resolved bytes in the engine and in the per-page handle Parse
-// and Render work through. Probe opens both too, so its verdict is the one
-// Parse and Render would give.
+// Opens the resolved bytes, once per call. The engine's own document decoder
+// is not used: it would read the file a second time, write the form, the
+// outline and the metadata as JSON, and give only a plain false for a file
+// that does not open. qpdf's error code tells a password or a damaged file
+// apart from an engine failure.
 void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
   const std::string& data = *out->buffer;
   if (!HasPdfHeader(data)) {
@@ -928,38 +929,11 @@ void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
     out->detail = "no %PDF- header in the first 1024 bytes";
     return;
   }
-  out->doc =
-      std::make_unique<pdflib::pdf_decoder<pdflib::DOCUMENT>>(out->timings);
   std::optional<std::string> password;
   if (request.has_password()) password = request.password();
-  bool ok = false;
-  try {
-    ok = out->doc->process_document_from_bytesio(out->buffer, password,
-                                                 "grpc-qparse request");
-  } catch (const std::exception& e) {
-    out->detail = e.what();
-  }
-  // The engine reports an open failure as a plain false, so the call's own
-  // qpdf handle, which Parse and Render need anyway, opens the bytes too:
-  // its error code tells a password or damaged file apart from an engine
-  // failure, and it keeps what qpdf had to repair.
   auto pages = std::make_unique<DocumentPages>();
-  std::string pages_detail;
-  const pdfv1::LoadStatus pages_status =
-      pages->Open(data, password, &pages_detail);
-  if (ok && pages_status == pdfv1::LOAD_STATUS_OK) {
-    out->pages = std::move(pages);
-    out->status = pdfv1::LOAD_STATUS_OK;
-    return;
-  }
-  out->doc.reset();
-  if (pages_status != pdfv1::LOAD_STATUS_OK) {
-    out->status = pages_status;
-    out->detail = pages_detail;
-    return;
-  }
-  out->status = pdfv1::LOAD_STATUS_ENGINE_ERROR;
-  if (out->detail.empty()) out->detail = "engine could not open the document";
+  out->status = pages->Open(data, password, &out->detail);
+  if (out->status == pdfv1::LOAD_STATUS_OK) out->pages = std::move(pages);
 }
 
 void FillCapabilities(const LoadedDocument& loaded,
@@ -972,7 +946,7 @@ void FillCapabilities(const LoadedDocument& loaded,
     return;
   }
   caps->set_page_count(
-      static_cast<uint32_t>(loaded.doc->get_number_of_pages()));
+      static_cast<uint32_t>(loaded.pages->page_count()));
   const bool has_outline = loaded.pages->HasOutline();
   for (int f = pdfv1::PdfFamily_MIN + 1; f <= pdfv1::PdfFamily_MAX; ++f) {
     if (!pdfv1::PdfFamily_IsValid(f)) continue;
@@ -1758,9 +1732,16 @@ grpc::Status QparseServiceImpl::ParseTo(
                            " is not carried: its value is not text, a name, "
                            "a number or a boolean");
     }
-    nlohmann::json xmp = loaded.doc->get_meta_xml();
-    if (xmp.is_string() && !xmp.get<std::string>().empty()) {
-      meta->set_xmp_xml(xmp.get<std::string>());
+    try {
+      std::optional<std::string> xmp = loaded.pages->Xmp();
+      if (xmp.has_value() && !xmp->empty()) {
+        meta->set_xmp_xml(*std::move(xmp));
+      }
+    } catch (const std::exception& e) {
+      auto* warning = trailer->add_warnings();
+      warning->set_family(pdfv1::PDF_FAMILY_DOC_METADATA);
+      warning->set_message("the XMP packet could not be read and is left out: " +
+                           PrintableAscii(e.what(), 256));
     }
     ++counts[pdfv1::PDF_FAMILY_DOC_METADATA];
     client_ok = Send(writer, &msg);

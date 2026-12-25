@@ -54,6 +54,10 @@ list for consensus mode via `GRPARSE_PDF_BACKEND`).
   jpeglib's, and LZW through the replacement filter in
   `src/lzw_filter.{h,cpp}` (qpdf's has no limit). `test/fixtures/bomb.pdf`
   and `lzw.pdf` pin these.
+- A call opens its document once (`DocumentPages`). Do not add the engine's
+  document decoder (`pdf_decoder<DOCUMENT>`) back: it opens the file a
+  second time, and it runs `std::regex` over the whole XMP packet, which
+  overflows the stack on a long run of blanks.
 - Nothing damaged or left out goes out as a whole document. The call's
   qpdf handle (`DocumentPages`) is where the service learns of it, since
   the engine only logs: qpdf's warnings are read after the open and after

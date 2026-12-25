@@ -84,6 +84,8 @@ struct ParseResult {
   uint64_t font_count = 0;
   std::string pages;  // The page inventory and every page chunk, serialized.
   int cells = 0;
+  pdfv1::DocMeta doc_meta;
+  std::vector<std::string> warnings;
 };
 
 ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
@@ -113,7 +115,12 @@ ParseResult Parse(pdfv1::PdfBackendService::Stub* stub, const std::string& pdf,
       for (const auto& font : message.fonts().fonts()) {
         result.fonts.push_back(font);
       }
+    } else if (message.has_doc_meta()) {
+      result.doc_meta = message.doc_meta();
     } else if (message.has_trailer()) {
+      for (const auto& warning : message.trailer().warnings()) {
+        result.warnings.push_back(warning.message());
+      }
       for (const auto& entry : message.trailer().counts()) {
         if (entry.family() == pdfv1::PDF_FAMILY_FONTS) {
           result.font_count = entry.count();
@@ -595,6 +602,60 @@ void CheckFontSizes(pdfv1::PdfBackendService::Stub* stub) {
   }
 }
 
+// The XMP packet arrives as the document stores it, whatever is in it, and
+// one that cannot be read is said to be missing.
+void CheckXmpPacket(pdfv1::PdfBackendService::Stub* stub) {
+  const auto with_metadata = [](const std::string& catalog_entry,
+                                const std::string& metadata) {
+    return Pdf({"<< /Type /Catalog /Pages 2 0 R " + catalog_entry + " >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 "
+                "/MediaBox [0 0 612 792] >>",
+                "<< /Type /Page /Parent 2 0 R >>", metadata});
+  };
+  const std::string start = "<?xpacket begin=\"\"?>\n<x:xmpmeta>\r\n  <a>1  2</a>";
+  const std::string end = "\n</x:xmpmeta>\n<?xpacket end=\"w\"?>";
+  struct Case {
+    std::string name;
+    std::string packet;
+  };
+  // Writers pad the packet with blanks so that it can be edited in place.
+  for (const Case& c : {Case{"a small packet", start + end},
+                        Case{"two megabytes of blanks",
+                             start + std::string(2 << 20, ' ') + end},
+                        Case{"two megabytes of line ends",
+                             start + std::string(2 << 20, '\n') + end}}) {
+    const ParseResult parsed =
+        Parse(stub, with_metadata("/Metadata 4 0 R", Stream(c.packet)),
+              {pdfv1::PDF_FAMILY_DOC_METADATA});
+    Check(parsed.status.ok() && parsed.load_status == pdfv1::LOAD_STATUS_OK &&
+              parsed.doc_meta.xmp_xml() == c.packet && parsed.warnings.empty(),
+          "XMP, " + c.name + ": the document's own bytes, got " +
+              std::to_string(parsed.doc_meta.xmp_xml().size()) + " of " +
+              std::to_string(c.packet.size()));
+  }
+  {
+    const ParseResult parsed = Parse(
+        stub,
+        with_metadata("/Metadata 4 0 R",
+                      "<< /Length 7 /Filter /FlateDecode >>\nstream\n"
+                      "no zlib\nendstream"),
+        {pdfv1::PDF_FAMILY_DOC_METADATA});
+    bool said = false;
+    for (const std::string& warning : parsed.warnings) {
+      said = said || warning.find("XMP") != std::string::npos;
+    }
+    Check(parsed.status.ok() && !parsed.doc_meta.has_xmp_xml() && said,
+          "XMP: a packet that does not decode is said to be left out");
+  }
+  {
+    const ParseResult parsed =
+        Parse(stub, with_metadata("", "null"), {pdfv1::PDF_FAMILY_DOC_METADATA});
+    Check(parsed.status.ok() && !parsed.doc_meta.has_xmp_xml() &&
+              parsed.warnings.empty(),
+          "XMP: a document without a packet has none, and no warning");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -628,6 +689,7 @@ int main(int argc, char** argv) {
   CheckHiddenImage(stub.get());
   CheckHeaderOffsets(stub.get(), hello);
   CheckFontSizes(stub.get());
+  CheckXmpPacket(stub.get());
 
   server->Shutdown();
   if (failures == 0) std::printf("font and header test passed\n");

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,11 @@ struct FieldsRead {
 FieldsRead ReadFormFields(QPDFObjectHandle page,
                           const std::array<double, 2>& origin,
                           ai::protomolt::parse::pdf::v1::PageChunk* chunk);
+
+// The catalog's XMP packet as stored, only its filters undone; nothing when
+// the catalog has no /Metadata stream. Throws what qpdf throws when the
+// stream does not decode.
+std::optional<std::string> ReadXmp(QPDF& qpdf);
 
 }  // namespace grpc_qparse
 

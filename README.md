@@ -44,6 +44,7 @@ given does not open it, `LOAD_STATUS_UNSUPPORTED_ENCRYPTION` for a
 security handler, `/V` or `/R` qpdf does not implement,
 `LOAD_STATUS_CORRUPT` for damage qpdf cannot recover from, and
 `LOAD_STATUS_ENGINE_ERROR` for anything else.
+Each call opens the document once, with qpdf; the engine gets its pages.
 A `%PDF-` header may start anywhere in the first 1024 bytes, as qpdf allows;
 without one there the verdict is `LOAD_STATUS_NOT_PDF`.
 
@@ -320,4 +321,6 @@ keys as UTF-8 whatever their encoding in the file, both dates and
 version from the header or a later catalog `/Version`, `linearized`,
 `tagged` from the catalog's `/MarkInfo /Marked`, and the XMP packet. An
 info value that is not text, a name, a number or a boolean is not carried
-and gets a `PDF_FAMILY_DOC_METADATA` warning naming its key.
+and gets a `PDF_FAMILY_DOC_METADATA` warning naming its key. The XMP packet
+is the document's own bytes with only the stream's filters undone; one that
+does not decode is left out with a warning.
