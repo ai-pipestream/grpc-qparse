@@ -98,8 +98,27 @@ case_bad_digest_refused() {
   [[ ! -s "$FAKE_DOCKER_LOG" ]]
 }
 
+case_newer_code_keeps_latest() {
+  : >"$FAKE_DOCKER_LOG"
+  write_index linux/amd64 linux/arm64
+  LATEST=false "$script" --version 0.2.0 --platforms linux/amd64,linux/arm64 \
+    --repo docker.io/pipestreamai/grpc-qparse "$amd64" "$arm64" >/dev/null
+  grep -qF -- "-t docker.io/pipestreamai/grpc-qparse:0.2.0 " "$FAKE_DOCKER_LOG" &&
+  ! grep -q ":latest" "$FAKE_DOCKER_LOG"
+}
+
+case_newer_code_and_no_version_names_nothing() {
+  : >"$FAKE_DOCKER_LOG"
+  write_index linux/amd64 linux/arm64
+  LATEST=false "$script" --version '' --platforms linux/amd64,linux/arm64 \
+    --repo docker.io/pipestreamai/grpc-qparse "$amd64" "$arm64" >/dev/null
+  [[ ! -s "$FAKE_DOCKER_LOG" ]]
+}
+
 check "two platforms, version and latest tags" case_two_platforms
 check "no version publishes only latest" case_no_version_only_latest
+check "newer code on main keeps latest" case_newer_code_keeps_latest
+check "newer code and no version name nothing" case_newer_code_and_no_version_names_nothing
 check "a missing leg refuses before touching docker" case_missing_leg_refuses_before_docker
 check "an index short of a platform fails the gate" case_missing_platform_in_index_fails
 check "an index without attestations fails the gate" case_missing_attestation_fails
