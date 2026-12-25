@@ -33,6 +33,16 @@ std::shared_ptr<std::string> DocumentCache::Lookup(
   return it->second.bytes;
 }
 
+bool DocumentCache::Wants(const std::string& sha256_hex, uint64_t size) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = entries_.find(sha256_hex);
+  if (it != entries_.end()) {
+    lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+    return false;
+  }
+  return config_.max_documents > 0 && size <= config_.max_bytes;
+}
+
 void DocumentCache::Insert(const std::string& sha256_hex,
                            std::shared_ptr<std::string> bytes) {
   const uint64_t size = bytes->size();

@@ -54,13 +54,37 @@ worker-process pool here. A cap on concurrent `Parse` and `Render` calls
 bounds memory instead: one `Render` at the full pixel budget holds about
 2 GiB (the canvas, its copy, the message and gRPC's serialized buffer). A
 call over the cap waits for a slot no longer than its client does, nor
-than the queue timeout, and then fails `RESOURCE_EXHAUSTED`. `Probe` and
-`GetServiceInfo` are not capped.
+than the queue timeout, and then fails `RESOURCE_EXHAUSTED`. `Probe` has a
+larger cap of its own, with the same wait, so probes and page work never
+wait for each other. `GetServiceInfo` is not capped.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `GRPC_QPARSE_MAX_CONCURRENT_CALLS` | half the cores, at least 2 | `Parse` and `Render` calls running at once; unset, 0 or unparseable keeps the default. Lower it when the container has less than about 2 GiB per call. |
+| `GRPC_QPARSE_MAX_CONCURRENT_PROBES` | four times the cap above | `Probe` calls running at once; unset, 0 or unparseable keeps the default. |
 | `GRPC_QPARSE_QUEUE_TIMEOUT_S` | 300 | Seconds a call waits for a slot; 0 leaves only the client's deadline. A value that is not whole seconds up to 604800 (a week) keeps the default. |
+
+Every `Probe`, `Parse`, `Render` and `ParseStream` writes one line to stderr
+when it ends, and so does each request of a `ParseStream`
+(`rpc=ParseStream.Parse`, `rpc=ParseStream.Render`):
+
+```
+2026-12-25T17:20:31.482Z grpc-qparse rpc=Parse doc_id=test-42 pages=8 range=0-8 cells=59 shapes=9 images=8 links=0 fields=0 rasters=0 pixels=0 decoded=8 skipped=0 bytes=10240 sha256=- load=LOAD_STATUS_OK status=OK slot_wait_ms=0.0 open_ms=0.4 decode_ms=11.2 decode_resources_ms=8.1 decode_contents_ms=1.9 raster_ms=0.0 write_ms=0.2 total_ms=12.1
+```
+
+`doc_id` is the request's, with spaces and the like as `%XX`; `sha256` is the
+first 12 digits of the request's; `skipped` counts the pages a `Parse` gives
+without their content. `decode_ms` is the time from a page's content to its
+items, and includes the engine's two parts, `decode_resources_ms` and
+`decode_contents_ms`. The
+lines are written by a thread of their own, so a call never waits for
+whoever reads stderr: when nobody does, lines past a bound are dropped and
+later counted as `calls_not_logged`. The error line of a skipped page or a
+failed `Render` ends with the same `doc_id` and `sha256`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GRPC_QPARSE_LOG_CALLS` | on | `off` writes no line per call. A client that asks for one page a call gets a line for every page. |
 
 ## Build and test
 
@@ -192,9 +216,15 @@ it has a typed per-page warning in its trailer, so it leaves the page's
 chunk out, names the page there and finishes OK. The budget comes from
 the environment:
 
+A page of a `Parse` whose items are over 4 MiB, the largest message a gRPC
+client takes unless told otherwise, comes in several `PageChunk` messages
+with the same `page_index`: text cells first, then shapes, images, links and
+form fields. A client adds them up. Any other page is one message.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `GRPC_QPARSE_RENDER_MAX_PIXELS` | 134217728 (2^27) | Pixels one page's raster may have; also the ceiling, since a 2^27-pixel RGBA raster is the most one 520 MiB message carries. Also the most pixels an image XObject (or its soft mask) may declare. |
+| `GRPC_QPARSE_PAGE_MESSAGE_BYTES` | 4194304 (4 MiB) | Bytes of one `Parse` message with page items, at least 65536; only a single item larger than this makes a larger message. |
 | `GRPC_QPARSE_MAX_DECODED_STREAM_BYTES` | 536870912 (512 MiB) | Bytes one Flate, RunLength or LZW stream may decode to, on every RPC, and the memory jpeglib may use for a DCT stream qpdf decodes; qpdf holds it process-wide. |
 
 Image samples are bounded before they are decoded. An image XObject a
