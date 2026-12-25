@@ -54,12 +54,14 @@ worker-process pool here. A cap on concurrent `Parse` and `Render` calls
 bounds memory instead: one `Render` at the full pixel budget holds about
 2 GiB (the canvas, its copy, the message and gRPC's serialized buffer). A
 call over the cap waits for a slot no longer than its client does, nor
-than the queue timeout, and then fails `RESOURCE_EXHAUSTED`. `Probe` and
-`GetServiceInfo` are not capped.
+than the queue timeout, and then fails `RESOURCE_EXHAUSTED`. `Probe` has a
+larger cap of its own, with the same wait, so probes and page work never
+wait for each other. `GetServiceInfo` is not capped.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `GRPC_QPARSE_MAX_CONCURRENT_CALLS` | half the cores, at least 2 | `Parse` and `Render` calls running at once; unset, 0 or unparseable keeps the default. Lower it when the container has less than about 2 GiB per call. |
+| `GRPC_QPARSE_MAX_CONCURRENT_PROBES` | four times the cap above | `Probe` calls running at once; unset, 0 or unparseable keeps the default. |
 | `GRPC_QPARSE_QUEUE_TIMEOUT_S` | 300 | Seconds a call waits for a slot; 0 leaves only the client's deadline. A value that is not whole seconds up to 604800 (a week) keeps the default. |
 
 Every `Probe`, `Parse`, `Render` and `ParseStream` writes one line to stderr

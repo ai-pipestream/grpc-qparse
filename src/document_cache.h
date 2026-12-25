@@ -36,6 +36,11 @@ class DocumentCache {
   // entry to most-recently-used.
   std::shared_ptr<std::string> Lookup(const std::string& sha256_hex);
 
+  // Whether Insert would add a document of this size under this digest: it
+  // is within the bounds and not there yet. A known digest is promoted. Lets
+  // a caller copy the bytes only when they stay.
+  bool Wants(const std::string& sha256_hex, uint64_t size);
+
   // Caches the bytes under their verified digest, subject to the configured
   // bounds; least-recently-used entries are evicted first. Re-inserting a
   // known digest just refreshes its recency.

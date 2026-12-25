@@ -845,7 +845,7 @@ class DocumentPages {
 
 struct LoadedDocument {
   // The resolved document bytes.
-  std::shared_ptr<std::string> buffer;
+  std::shared_ptr<const std::string> buffer;
   // The document, open. It reads buffer in place, so it
   // is declared after it and destroyed first.
   std::unique_ptr<DocumentPages> pages;
@@ -869,7 +869,9 @@ ResolveOutcome ResolveDocumentBytes(const pdfv1::PdfDocument& request,
                                     LoadedDocument* out) {
   const std::string& data = request.data();
   if (!data.empty()) {
-    out->buffer = std::make_shared<std::string>(data);
+    // The call reads the request's own bytes: the request outlives it.
+    out->buffer = std::shared_ptr<const std::string>(
+        std::shared_ptr<const std::string>(), &data);
     if (!request.has_sha256()) return ResolveOutcome::kOk;
     const std::string digest = Sha256Hex(data);
     if (request.sha256() != digest) {
@@ -877,7 +879,9 @@ ResolveOutcome ResolveDocumentBytes(const pdfv1::PdfDocument& request,
       out->detail = "data does not hash to the given sha256";
       return ResolveOutcome::kVerdict;
     }
-    cache->Insert(digest, out->buffer);
+    if (cache->Wants(digest, data.size())) {
+      cache->Insert(digest, std::make_shared<std::string>(data));
+    }
     return ResolveOutcome::kOk;
   }
   if (!request.has_sha256()) {
@@ -935,6 +939,13 @@ void LoadDocument(const pdfv1::PdfDocument& request, LoadedDocument* out) {
   auto pages = std::make_unique<DocumentPages>();
   out->status = pages->Open(data, password, &out->detail);
   if (out->status == pdfv1::LOAD_STATUS_OK) out->pages = std::move(pages);
+}
+
+// Waits for one of the slots and records how long that took.
+grpc::Status Admit(CallSlots* slots, grpc::ServerContext* context,
+                   CallRecord* record, CallSlots::Slot* slot) {
+  Stopwatch waiting(&record->slot_wait);
+  return slots->Acquire(context, slot);
 }
 
 // Resolves and opens a call's document. The verdict is in out->status; a
@@ -1570,10 +1581,16 @@ void InitEngine(const std::string& resources_dir,
   pdflib::pdf_resource<pdflib::PAGE_FONT>::initialise(data, timings);
 }
 
-grpc::Status QparseServiceImpl::Probe(grpc::ServerContext* /*context*/,
+grpc::Status QparseServiceImpl::Probe(grpc::ServerContext* context,
                                       const pdfv1::ProbeRequest* request,
                                       pdfv1::ProbeResponse* response) {
   CallLog log("Probe", request->document());
+  CallSlots::Slot slot;
+  if (grpc::Status admitted =
+          Admit(&probe_slots_, context, &log.record(), &slot);
+      !admitted.ok()) {
+    return log.Finish(admitted);
+  }
   LoadedDocument loaded;
   if (grpc::Status opened = OpenDocument(request->document(), nullptr, &cache_,
                                          &log.record(), &loaded);
@@ -1590,13 +1607,6 @@ grpc::Status QparseServiceImpl::Parse(
     grpc::ServerWriter<pdfv1::ParseResponse>* writer) {
   ServerWriterSink<pdfv1::ParseResponse> sink(writer);
   return ParseTo(context, request, nullptr, &sink);
-}
-
-grpc::Status QparseServiceImpl::Admit(grpc::ServerContext* context,
-                                      CallRecord* record,
-                                      CallSlots::Slot* slot) {
-  Stopwatch waiting(&record->slot_wait);
-  return slots_.Acquire(context, slot);
 }
 
 grpc::Status QparseServiceImpl::ParseTo(
@@ -1619,7 +1629,8 @@ grpc::Status QparseServiceImpl::ParseRecorded(
     }
   }
   CallSlots::Slot slot;
-  if (grpc::Status admitted = Admit(context, record, &slot); !admitted.ok()) {
+  if (grpc::Status admitted = Admit(&slots_, context, record, &slot);
+      !admitted.ok()) {
     return admitted;
   }
   LoadedDocument loaded;
@@ -1975,7 +1986,8 @@ grpc::Status QparseServiceImpl::RenderRecorded(
     return background;
   }
   CallSlots::Slot slot;
-  if (grpc::Status admitted = Admit(context, record, &slot); !admitted.ok()) {
+  if (grpc::Status admitted = Admit(&slots_, context, record, &slot);
+      !admitted.ok()) {
     return admitted;
   }
   LoadedDocument loaded;

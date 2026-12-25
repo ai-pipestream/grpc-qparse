@@ -24,6 +24,17 @@ bool WholeNumberFromEnv(const char* name, unsigned long long* out) {
   return true;
 }
 
+// The most slots taken from the environment.
+constexpr unsigned kMaxSlots = 1U << 16;
+
+// A number of slots from the environment; the default when it is not set to
+// one above zero.
+unsigned SlotsFromEnv(const char* name, unsigned default_slots) {
+  unsigned long long value = 0;
+  if (!WholeNumberFromEnv(name, &value) || value == 0) return default_slots;
+  return static_cast<unsigned>(std::min<unsigned long long>(value, kMaxSlots));
+}
+
 }  // namespace
 
 unsigned DefaultMaxConcurrentCalls() {
@@ -32,17 +43,23 @@ unsigned DefaultMaxConcurrentCalls() {
 
 CallLimits CallLimitsFromEnv() {
   CallLimits limits;
+  limits.max_concurrent =
+      SlotsFromEnv("GRPC_QPARSE_MAX_CONCURRENT_CALLS", limits.max_concurrent);
+  limits.max_probes =
+      SlotsFromEnv("GRPC_QPARSE_MAX_CONCURRENT_PROBES", limits.max_probes);
   unsigned long long value = 0;
-  if (WholeNumberFromEnv("GRPC_QPARSE_MAX_CONCURRENT_CALLS", &value) &&
-      value > 0) {
-    limits.max_concurrent = static_cast<unsigned>(
-        std::min<unsigned long long>(value, 1U << 16));
-  }
   if (WholeNumberFromEnv("GRPC_QPARSE_QUEUE_TIMEOUT_S", &value) &&
       value <= kMaxQueueTimeoutSeconds) {
     limits.queue_timeout = std::chrono::seconds(value);
   }
   return limits;
+}
+
+CallLimits ProbeLimits(const CallLimits& limits) {
+  CallLimits probes = limits;
+  probes.max_concurrent =
+      limits.max_probes > 0 ? limits.max_probes : 4 * limits.max_concurrent;
+  return probes;
 }
 
 grpc::Status CallSlots::Acquire(grpc::ServerContext* context, Slot* slot) {
